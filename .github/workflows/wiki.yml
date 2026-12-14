@@ -31,7 +31,12 @@ jobs:
       - name: Build Wiki pages
         run: python3 scripts/build_wiki.py --output "$RUNNER_TEMP/wiki-generated"
 
+      - name: Report disabled Wiki
+        if: ${{ !github.event.repository.has_wiki }}
+        run: echo "::notice::Wiki is disabled for this repository. Pages were built but not published."
+
       - name: Clone initialized Wiki repository
+        if: github.event.repository.has_wiki
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -40,6 +45,7 @@ jobs:
             "$RUNNER_TEMP/wiki-repository"
 
       - name: Publish generated pages
+        if: github.event.repository.has_wiki
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
