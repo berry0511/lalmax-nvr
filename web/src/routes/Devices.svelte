@@ -32,10 +32,11 @@
     Monitor, Search, Pencil, Pause, RotateCw, Eye,
     MoreVertical, Archive, Trash2, Image, Settings,
     Film, AlertTriangle, Download, Mic, MicOff, X,
-    ChevronDown, ChevronRight, Clock, FastForward, Rewind,
+    ChevronDown, ChevronRight, Clock, FastForward, Rewind, CircleDot, Repeat2,
     CheckSquare, Link, Plus, Server, WifiOff as WifiOffIcon, Bell
   } from 'lucide-svelte';
   import DiscoveryPanel from '$lib/components/DiscoveryPanel.svelte';
+  import CameraSnapshotPreview from '$lib/components/CameraSnapshotPreview.svelte';
   import CameraCard from '$lib/components/CameraCard.svelte';
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import ArchiveConfirmDialog from '$lib/components/ArchiveConfirmDialog.svelte';
@@ -1653,19 +1654,22 @@
                 {#if device.channels && device.channels.length > 0}
                   <div class="mt-4 border-t th-border pt-4">
                     <h4 class="text-sm font-medium th-text-secondary mb-3">通道列表 ({device.channels.length})</h4>
-                    <div class="grid gap-3">
-                      {#each device.channels as channel}
+                    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                      {#each device.channels as channel (channel.channel_id)}
                         {@const streamKey = `${device.device_id}:${channel.channel_id}`}
                         {@const channelCamera = getGB28181ChannelCamera(device, channel.channel_id)}
                         {@const isChannelPlaying = channel.is_playing === true}
                         {@const isChannelPaused = channelCamera && (channelCamera.recording_paused || pausedCameras.has(channelCamera.id))}
                         
-                        <div class="bg-white dark:bg-gray-800 rounded-lg border th-border overflow-hidden">
-                          <!-- Channel Header -->
-                          <div class="flex items-center justify-between p-3">
-                            <div class="flex items-center gap-2">
+                        <div class="card flex flex-col overflow-hidden border th-border">
+                          <CameraSnapshotPreview
+                            cameraId={channelCamera?.enabled ? channelCamera.id : undefined}
+                            refresh={channel.media_active === true}
+                          />
+                          <div class="flex flex-1 flex-col gap-3 p-4">
+                            <div class="flex flex-wrap items-center gap-2">
                               <Video class="w-4 h-4 th-text-tertiary" />
-                              <span class="text-sm font-medium th-text-primary">{channel.name || channel.channel_id}</span>
+                              <span class="min-w-0 break-all font-medium th-text-primary">{channel.name || channel.channel_id}</span>
                               <span class="px-1.5 py-0.5 text-xs rounded {isChannelPlaying ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-600'}">
                                 {isChannelPlaying ? '点播会话已建立' : '未点播'}
                               </span>
@@ -1677,7 +1681,7 @@
                               </span>
                             </div>
                             
-                            <div class="flex items-center gap-1">
+                            <div class="mt-auto flex flex-wrap items-center gap-1 border-t th-border pt-2">
                               <!-- Broadcast button -->
                               {#if broadcastingChannels.has(streamKey)}
                                 <button
@@ -1730,7 +1734,7 @@
                                     disabled={!device.is_online}
                                     title="开始录制"
                                   >
-                                    <Play size={14} />
+                                    <CircleDot size={14} />
                                   </button>
                                 {/if}
                                 
@@ -1739,7 +1743,7 @@
                                   class="btn btn-ghost px-2 py-1 text-sm"
                                   title="重启录像"
                                 >
-                                  <RotateCw size={14} />
+                                  <Repeat2 size={14} />
                                 </button>
                               {/if}
 
@@ -1797,19 +1801,6 @@
                               {/if}
                             </div>
                           </div>
-
-                          <!-- Snapshot Preview for channels with camera -->
-                          {#if channelCamera && channelCamera.enabled}
-                            <div class="aspect-video bg-gray-100 max-h-48 overflow-hidden">
-                              <img
-                                src="{getSnapshotUrl(channelCamera.id)}&_t={Date.now()}"
-                                alt={channelCamera.name}
-                                class="w-full h-full object-cover"
-                                loading="lazy"
-                                onerror={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
-                              />
-                            </div>
-                          {/if}
                         </div>
                       {/each}
                     </div>

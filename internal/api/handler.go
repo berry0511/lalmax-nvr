@@ -1138,7 +1138,11 @@ type cameraSessionStatus struct {
 // getCameraID returns the URL-decoded camera ID from the request.
 // This handles IDs with colons (e.g., GB28181 device:channel) that get encoded as %3A.
 func getCameraID(r *http.Request) string {
-	id := chi.URLParam(r, "id")
+	return cameraIDFromParam(r, "id")
+}
+
+func cameraIDFromParam(r *http.Request, param string) string {
+	id := chi.URLParam(r, param)
 	if decoded, err := url.PathUnescape(id); err == nil {
 		return decoded
 	}

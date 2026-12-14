@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/lalmax-pro/lalmax-nvr/internal/camera"
 	"github.com/lalmax-pro/lalmax-nvr/internal/config"
 	"github.com/lalmax-pro/lalmax-nvr/internal/media"
@@ -22,7 +21,7 @@ const snapshotCacheTTL = 10 * time.Second
 
 // handleGetSnapshot returns the latest snapshot for a camera.
 func (h *Handler) handleGetSnapshot(w http.ResponseWriter, r *http.Request) {
-	cameraID := chi.URLParam(r, "camera_id")
+	cameraID := cameraIDFromParam(r, "camera_id")
 	if cameraID == "" {
 		writeError(w, http.StatusBadRequest, "camera_id is required")
 		return
@@ -275,7 +274,7 @@ func captureSnapshotWithFFmpeg(ctx context.Context, ffmpegPath, inputURL string)
 
 // handleGetLatestSnapshot returns the latest snapshot file path.
 func (h *Handler) handleGetLatestSnapshot(w http.ResponseWriter, r *http.Request) {
-	cameraID := chi.URLParam(r, "camera_id")
+	cameraID := cameraIDFromParam(r, "camera_id")
 	if cameraID == "" {
 		writeError(w, http.StatusBadRequest, "camera_id is required")
 		return
@@ -311,7 +310,7 @@ func (h *Handler) handleGetLatestSnapshot(w http.ResponseWriter, r *http.Request
 
 // handleTakeSnapshot takes an immediate snapshot from a camera.
 func (h *Handler) handleTakeSnapshot(w http.ResponseWriter, r *http.Request) {
-	cameraID := chi.URLParam(r, "camera_id")
+	cameraID := cameraIDFromParam(r, "camera_id")
 	if cameraID == "" {
 		writeError(w, http.StatusBadRequest, "camera_id is required")
 		return
