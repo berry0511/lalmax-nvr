@@ -39,6 +39,7 @@
   } from 'lucide-svelte';
   import DiscoveryPanel from '$lib/components/DiscoveryPanel.svelte';
   import CameraCard from '$lib/components/CameraCard.svelte';
+  import CameraSnapshotPreview from "$lib/components/CameraSnapshotPreview.svelte";
   import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
   import ArchiveConfirmDialog from '$lib/components/ArchiveConfirmDialog.svelte';
   import CameraForm from '$lib/components/CameraForm.svelte';
@@ -1636,6 +1637,9 @@
                         {@const isChannelPaused = channelCamera && (channelCamera.recording_paused || pausedCameras.has(channelCamera.id))}
                         
                         <div class="bg-white dark:bg-gray-800 rounded-lg border th-border overflow-hidden">
+                          {#if channelCamera?.enabled}
+                            <div class="w-full max-w-sm"><CameraSnapshotPreview cameraId={channelCamera.id} refresh={mediaPlaying} /></div>
+                          {/if}
                           <!-- Channel Header -->
                           <div class="flex flex-wrap items-center justify-between gap-1 px-2 py-1.5">
                             <div class="flex flex-wrap items-center gap-1.5 min-w-0">

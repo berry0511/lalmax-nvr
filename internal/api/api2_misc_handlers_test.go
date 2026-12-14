@@ -964,7 +964,7 @@ func TestApi2MiscSnapshotServe(t *testing.T) {
 
 	// Config-only lookup (no CameraManager) still resolves cameras.
 	cfg := &config.Config{Cameras: []config.CameraConfig{{
-		ID:          "cam-cfg",
+		ID:          "device:channel",
 		Name:        "Cfg",
 		Protocol:    "http_jpeg",
 		URL:         srv.URL + "/stream",
@@ -972,7 +972,7 @@ func TestApi2MiscSnapshotServe(t *testing.T) {
 		Enabled:     true,
 	}}}
 	cfgHandler := NewHandler(db, store, noopAuthMW(), cfg, nil, "", nil, nil)
-	rr = doRequest(t, cfgHandler.Routes(), "GET", "/api/snapshots/cam-cfg", nil, "", "")
+	rr = doRequest(t, cfgHandler.Routes(), "GET", "/api/snapshots/device%3Achannel", nil, "", "")
 	require.Equal(t, http.StatusOK, rr.Code)
 	require.Equal(t, jpegData, rr.Body.Bytes())
 

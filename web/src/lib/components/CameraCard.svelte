@@ -1,11 +1,12 @@
 <script lang="ts">
   import { t } from '$lib/i18n';
-  import { normalizeProtocol, enableCamera, disableCamera, getSnapshotUrl, activateCamera, rediscoverCamera, apiRequest } from '$lib/api';
+  import { normalizeProtocol, enableCamera, disableCamera, activateCamera, rediscoverCamera, apiRequest } from '$lib/api';
   import type { Camera, ProtocolInfo } from '$lib/api';
   import type { CameraHealth } from '$lib/api/health';
   import type { PTZCapabilitiesDetailed } from '$lib/api/cameras';
   import { Pencil, Play, Square, RotateCw, Eye, MoreVertical, Archive, Trash2, Image, Bell, Move, Mic, MicOff, Camera as CameraIcon, ZoomIn, Home, CalendarClock, CircleOff, KeyRound, Search, GitBranch } from 'lucide-svelte';
   import { showToast } from '$lib/toast';
+  import CameraSnapshotPreview from '$lib/components/CameraSnapshotPreview.svelte';
   import CameraFlowTree from '$lib/components/CameraFlowTree.svelte';
   import PlaybackURLs from '$lib/components/PlaybackURLs.svelte';
   import { selectPlaybackURLs } from '$lib/playback-urls';
@@ -209,18 +210,7 @@
 >
   <!-- Snapshot Preview -->
   {#if showSnapshot && camera.enabled}
-    <div class="snapshot-preview">
-      <img
-        src="{getSnapshotUrl(camera.id)}&_t={Date.now()}"
-        alt={shownName}
-        class="snapshot-img"
-        loading="lazy"
-        onerror={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
-      />
-      <div class="snapshot-overlay">
-        <Image size={16} class="text-white/60" />
-      </div>
-    </div>
+    <CameraSnapshotPreview cameraId={camera.id} />
   {/if}
 
   <!-- Content -->
@@ -605,40 +595,7 @@
     color: var(--text-primary);
   }
 
-  /* Snapshot preview */
-  .snapshot-preview {
-    position: relative;
-    width: 100%;
-    aspect-ratio: 16 / 9;
-    overflow: hidden;
-    background: var(--bg-secondary);
-  }
 
-  .snapshot-img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    transition: transform 0.2s ease;
-  }
-
-  .snapshot-preview:hover .snapshot-img {
-    transform: scale(1.05);
-  }
-
-  .snapshot-overlay {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: rgba(0, 0, 0, 0.2);
-    opacity: 0;
-    transition: opacity 0.2s ease;
-  }
-
-  .snapshot-preview:hover .snapshot-overlay {
-    opacity: 1;
-  }
 
   /* Toggle switch — matches Settings.svelte pattern */
   .toggle-switch {
