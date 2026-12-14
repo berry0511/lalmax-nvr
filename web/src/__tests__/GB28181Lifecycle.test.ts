@@ -4,12 +4,13 @@ import { toasts } from '$lib/toast';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import Devices from '../routes/Devices.svelte';
 import {
-  deleteGB28181Device, listCameras, listGB28181Devices, playGB28181Stream, startCamera, stopCamera, stopGB28181Stream,
+  deleteGB28181Device, getSnapshotUrl, listCameras, listGB28181Devices, playGB28181Stream, startCamera, stopCamera, stopGB28181Stream,
   type Camera, type GB28181Channel,
 } from '$lib/api';
 
 vi.mock('$lib/api', async (importOriginal) => ({
   ...await importOriginal<typeof import('$lib/api')>(),
+  getSnapshotUrl: vi.fn(() => '/snapshot'),
   listCameras: vi.fn(),
   listGB28181Devices: vi.fn(),
   deleteGB28181Device: vi.fn().mockResolvedValue(undefined),
@@ -63,6 +64,16 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   cleanup();
+});
+
+it('keeps active GB channels compact without a snapshot or a snapshot request', async () => {
+  vi.mocked(listCameras).mockResolvedValue([{ ...camera, status: 'recording' } as Camera]);
+  const view = render(Devices, { initialTab: 'gb28181' });
+  expect(await view.findByText('录像中')).toBeTruthy();
+  expect(view.getByText('播放中')).toBeTruthy();
+  expect(view.getByTitle('停止推流')).toBeTruthy();
+  expect(view.queryByText('暂无快照')).toBeNull();
+  expect(getSnapshotUrl).not.toHaveBeenCalled();
 });
 
 it('displays an active dialog with no recorder and permits stop and play without a camera', async () => {
