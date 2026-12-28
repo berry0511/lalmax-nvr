@@ -398,16 +398,28 @@ func (s *Server) runUDP(ctx context.Context) {
 	}
 }
 
+type packetSource struct {
+	tcp  *byte
+	peer string
+}
+
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 
+	source := packetSource{tcp: new(byte)}
 	history := make([]byte, 0, readBufSize)
 	buf := make([]byte, readBufSize)
-	active := make(map[string]chan Packet)
+	type channelBinding struct {
+		name    string
+		serial  int
+		packets chan Packet
+	}
+	active := make(map[string]channelBinding)
 	blocked := make(map[string]bool)
 	var lockedPhone int
 	defer func() {
-		for name := range active {
+		for _, binding := range active {
+			name := binding.name
 			s.hub.clearDownlink(name, conn)
 			s.hub.releaseTCP(name)
 		}
@@ -451,35 +463,32 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				if blocked[wire] {
 					continue
 				}
-				name := s.publication(wire)
-				// A purpose change invalidates this wire channel, not its TCP siblings.
-				// Do not let a later reversal revive the old channel on this connection.
-				old := wire
-				if active[wire] == nil {
-					old = "jt-playback-" + wire
-				}
-				if active[old] != nil && old != name {
+				name, grant := s.destination(wire)
+				binding, ok := active[wire]
+				// Pin the channel grant, not the server-wide authorizer version:
+				// reconfiguring a sibling must not invalidate this channel.
+				if ok && (binding.name != name || binding.serial != grant.serial) {
 					blocked[wire] = true
-					delete(active, old)
-					s.hub.clearDownlink(old, conn)
-					s.hub.releaseTCP(old)
+					delete(active, wire)
+					s.hub.clearDownlink(binding.name, conn)
+					s.hub.releaseTCP(binding.name)
 					continue
 				}
 				if name == "" {
 					continue
 				}
-				ch, ok := active[name]
 				if !ok {
 					streamCh, acqErr := s.hub.acquire(name, true)
 					if acqErr != nil {
 						nazalog.Errorf("jt1078 acquire stream failed. stream=%s err=%v", name, acqErr)
 						return
 					}
-					ch = streamCh
-					active[name] = ch
+					binding = channelBinding{name: name, serial: grant.serial, packets: streamCh}
+					active[wire] = binding
 					s.hub.bindDownlink(name, conn)
 				}
-				s.hub.send(name, ch, pkt)
+				pkt.server, pkt.grant, pkt.source = s, grant, source
+				s.hub.send(name, binding.packets, pkt)
 				if len(history) == 0 {
 					break
 				}
@@ -593,6 +602,7 @@ func (s *Server) handleDatagramFrom(peer string, data []byte) {
 			nazalog.Errorf("jt1078 udp acquire failed. stream=%s err=%v", pkt.StreamName(), acqErr)
 			return
 		}
+		pkt.server, pkt.grant, pkt.source = s, grant, packetSource{peer: peer}
 		s.hub.send(name, ch, pkt)
 	}
 }
@@ -615,12 +625,35 @@ func publish(host customizePubHost, session logic.ICustomizePubSessionContext, n
 	asm := newFrameAssembler()
 	var (
 		clockStarted bool
-		startOnce    sync.Once
+		epoch        udpGrant
 		startTs      int64
 		lastTs       int64
 		sawADTS      bool
 	)
 	for pkt := range ch {
+		// Authorizations can change while a slow publisher drains its queue.
+		// Check again here, before either assembling fragments or feeding media.
+		if pkt.server != nil {
+			dst, current := pkt.server.destination(pkt.StreamName())
+			if dst != name || current.serial != pkt.grant.serial || pkt.source.tcp == nil && current.version != pkt.grant.version {
+				continue
+			}
+			// Dynamic authorizers supply channel-local serials. Static
+			// authorizers share one version across both transports.
+			if pkt.grant.serial != 0 {
+				pkt.grant.version = 0
+			}
+			if epoch != pkt.grant {
+				epoch = pkt.grant
+				if sawADTS {
+					session.WithOption(func(o *base.AvPacketStreamOption) { o.AudioFormat = base.AvPacketStreamAudioFormatRawAac })
+				}
+				asm = newFrameAssembler()
+				raw = recordaudio.Publisher{}
+				clockStarted, sawADTS = false, false
+				startTs, lastTs = 0, 0
+			}
+		}
 		if pkt.DataType == DataTypePenetrate {
 			continue
 		}
@@ -634,7 +667,7 @@ func publish(host customizePubHost, session logic.ICustomizePubSessionContext, n
 				origin = int64(pkt.Timestamp)
 			}
 			if raw.Send(name, "jt8", int64(pkt.Timestamp)-origin, data) {
-				startOnce.Do(func() { startTs = origin; clockStarted = true })
+				startTs, clockStarted = origin, true
 				continue
 			}
 		}
@@ -659,10 +692,9 @@ func publish(host customizePubHost, session logic.ICustomizePubSessionContext, n
 				option.AudioFormat = base.AvPacketStreamAudioFormatAdtsAac
 			})
 		}
-		startOnce.Do(func() {
-			startTs = int64(pkt.Timestamp)
-			clockStarted = true
-		})
+		if !clockStarted {
+			startTs, clockStarted = int64(pkt.Timestamp), true
+		}
 		ts := int64(pkt.Timestamp) - startTs
 		if ts < 0 {
 			ts = lastTs
@@ -681,8 +713,11 @@ func publish(host customizePubHost, session logic.ICustomizePubSessionContext, n
 }
 
 type framePart struct {
-	buf  []byte
-	next uint16
+	source    packetSource
+	pt        PTType
+	timestamp uint64
+	buf       []byte
+	next      uint16
 }
 
 type frameAssembler struct {
@@ -702,13 +737,14 @@ func (a *frameAssembler) push(pkt Packet) (bool, []byte) {
 		return true, append([]byte(nil), pkt.Body...)
 	case SubcontractTypeFirst:
 		a.cur[pkt.DataType] = &framePart{
+			source: pkt.source, pt: pkt.Flag.PT, timestamp: pkt.Timestamp,
 			buf:  append([]byte(nil), pkt.Body...),
 			next: pkt.Seq + 1,
 		}
 		return false, nil
 	case SubcontractTypeMiddle, SubcontractTypeLast:
 		part := a.cur[pkt.DataType]
-		if part == nil || pkt.Seq != part.next || len(part.buf)+len(pkt.Body) > maxFrameBytes {
+		if part == nil || part.source != pkt.source || part.pt != pkt.Flag.PT || part.timestamp != pkt.Timestamp || pkt.Seq != part.next || len(part.buf)+len(pkt.Body) > maxFrameBytes {
 			delete(a.cur, pkt.DataType)
 			return false, nil
 		}

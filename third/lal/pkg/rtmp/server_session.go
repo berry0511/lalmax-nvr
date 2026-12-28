@@ -10,6 +10,7 @@ package rtmp
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -24,6 +25,8 @@ import (
 )
 
 // TODO chef: 没有进化成Pub Sub时的超时释放
+
+var errMissingStreamName = errors.New("Missing stream name; use /live/name")
 
 type IServerSessionObserver interface {
 	OnRtmpConnect(session *ServerSession, opa ObjectPairArray)
@@ -246,7 +249,8 @@ func (s *ServerSession) doMsg(stream *Stream) error {
 
 	}
 
-	if err != nil {
+	// A rejected publish is logged without dumping its query or stream key.
+	if err != nil && err != errMissingStreamName {
 		Log.Errorf("[%s] doMsg failed. stream=%s, msg=%s", s.UniqueKey(), stream.toDebugString(), hex.EncodeToString(refForDebugLog))
 	}
 
@@ -453,11 +457,20 @@ func (s *ServerSession) doPublish(tid int, stream *Stream) (err error) {
 	if err = stream.msg.readNull(); err != nil {
 		return err
 	}
-	s.streamNameWithRawQuery, err = stream.msg.readStringWithType()
+	raw, err := stream.msg.readStringWithType()
 	if err != nil {
 		return err
 	}
-	ss := strings.Split(s.streamNameWithRawQuery, "?")
+	ss := strings.Split(raw, "?")
+	// Validate before reporting success or changing the session's publisher state.
+	if strings.TrimSpace(ss[0]) == "" {
+		Log.Warnf("[%s] RTMP publish rejected: %s", s.UniqueKey(), errMissingStreamName)
+		if err := s.packer.writePublishStatus(s.conn, int(stream.header.MsgStreamId), "error", "NetStream.Publish.BadName", errMissingStreamName.Error()); err != nil {
+			return err
+		}
+		return errMissingStreamName
+	}
+	s.streamNameWithRawQuery = raw
 	s.streamName = ss[0]
 	if len(ss) == 2 {
 		s.rawQuery = ss[1]

@@ -1860,8 +1860,8 @@ func (cm *CameraManager) RemoveCamera(ctx context.Context, cameraID string) (ret
 	return nil
 }
 
-// ArchiveCamera archives a camera: stops recorder, merges segments, marks archived in DB,
-// marks all recordings archived, and removes from config YAML.
+// ArchiveCamera commits camera and recording visibility together, stops the
+// writer, merges archived segments and removes the camera from config.
 // The camera row and recordings are preserved in the database.
 // Merge failure is non-blocking (logged but continues).
 func (cm *CameraManager) ArchiveCamera(ctx context.Context, cameraID string) error {
@@ -1916,8 +1916,8 @@ func (cm *CameraManager) archiveCamera(ctx context.Context, cameraID string, rel
 		cm.healthMgr.OnCameraRemoved(cameraID, rec)
 	}
 	if cm.mergeMgr != nil {
-		if err := cm.mergeMgr.MergeCamera(ctx, cameraID); err != nil {
-			logger.Warn("merge before archive failed", "camera_id", cameraID, "error", err)
+		if err := cm.mergeMgr.MergeArchivedCamera(ctx, cameraID); err != nil {
+			logger.Warn("archive merge failed", "camera_id", cameraID, "error", err)
 		}
 	}
 	logger.Info("archived recordings", "camera_id", cameraID, "count", affected)
@@ -2490,6 +2490,22 @@ func (cm *CameraManager) StopCamera(ctx context.Context, cameraID string) (retEr
 
 func (cm *CameraManager) startMediaPullLocked(ctx context.Context, cam config.CameraConfig) error {
 	if !cm.shouldStartMediaPull(cam) {
+		// RTSP may reuse a live relay without calling StartPull. Verify
+		// ownership again inside the binding lock, as on duplicate start.
+		if cam.Protocol == string(model.ProtoRTSP) && cm.db != nil && cm.mediaEngine != nil {
+			stream := cm.ingestStreamID(cam)
+			defer cm.db.LockRelayStream(stream)()
+			b, err := cm.db.GetStreamBinding(ctx, stream)
+			if err != nil {
+				return err
+			}
+			if b != nil {
+				if b.CameraID != cam.ID {
+					return storage.ErrCameraStreamBindingChanged
+				}
+				_ = cm.transferPullLocked(ctx, cam.ID, stream)
+			}
+		}
 		return nil
 	}
 	sourceURL, err := cm.resolveMediaSourceURL(ctx, cam)
@@ -2502,12 +2518,14 @@ func (cm *CameraManager) startMediaPullLocked(ctx context.Context, cam config.Ca
 	// Convert AutoStopNoViewSec from config to duration
 	autoStopNoView := time.Duration(cm.cfg.Streaming.AutoStopNoViewSec) * time.Second
 	stream := cm.ingestStreamID(cam)
+	bound := false
 	if cm.db != nil {
 		defer cm.db.LockRelayStream(stream)()
 		b, e := cm.db.GetStreamBinding(ctx, stream)
 		if e != nil {
 			return e
 		}
+		bound = b != nil
 		if b != nil && b.CameraID != cam.ID {
 			return storage.ErrCameraStreamBindingChanged
 		}
@@ -2524,6 +2542,9 @@ func (cm *CameraManager) startMediaPullLocked(ctx context.Context, cam config.Ca
 	if err != nil {
 		// If stream already exists, it's not an error - the recorder can connect to the existing stream
 		if isDupInStreamError(err) {
+			if bound {
+				cm.transferPullLocked(ctx, cam.ID, stream)
+			}
 			logger.Info("stream already exists, skipping pull start", "camera_id", cam.ID)
 			return nil
 		}
@@ -2535,8 +2556,39 @@ func (cm *CameraManager) startMediaPullLocked(ctx context.Context, cam config.Ca
 	return nil
 }
 
-// Legacy relay control is name-only. Verify the session immediately before
-// stopping it, and never claim another camera's relay or a duplicate start.
+// transferPullLocked runs under LockRelayStream after confirming the binding.
+// Never adopt an external publisher or a replacement with the same stream name.
+func (cm *CameraManager) transferPullLocked(ctx context.Context, camera, stream string) error {
+	next := [2]string{camera, stream}
+	var candidates [][2]string
+	cm.pullSessions.Range(func(k, v any) bool {
+		key := k.([2]string)
+		if key[1] == stream && key != next {
+			candidates = append(candidates, key)
+		}
+		return true
+	})
+	if len(candidates) == 0 {
+		return nil
+	}
+	current, err := cm.mediaEngine.GetStream(ctx, stream)
+	// A failed lookup does not prove that the publisher disappeared. Leave
+	// the original evidence intact for the next start or explicit stop.
+	if err != nil && !media.IsRelayPullNotFound(err) {
+		return err
+	}
+	var id string
+	if err == nil && current != nil && current.StreamID == stream && current.Publisher != nil {
+		id = current.Publisher.SessionID
+	}
+	for _, key := range candidates {
+		if v, ok := cm.pullSessions.LoadAndDelete(key); ok && id != "" && v == id {
+			cm.pullSessions.Store(next, id)
+		}
+	}
+	return nil
+}
+
 func (cm *CameraManager) stopOwnedPull(ctx context.Context, camera, stream string) error {
 	key := [2]string{camera, stream}
 	if cm.db != nil {
@@ -2546,9 +2598,16 @@ func (cm *CameraManager) stopOwnedPull(ctx context.Context, camera, stream strin
 			return err
 		}
 		if b != nil && b.CameraID != camera {
-			// The relay may have been inherited without changing its session ID.
-			cm.pullSessions.Delete(key)
+			// Archive can precede the new owner's duplicate StartPull.
+			if _, owned := cm.pullSessions.Load(key); owned {
+				cm.transferPullLocked(ctx, b.CameraID, stream)
+			}
 			return nil
+		}
+		if b != nil {
+			if err := cm.transferPullLocked(ctx, camera, stream); err != nil {
+				return err
+			}
 		}
 	}
 	id, owned := cm.pullSessions.Load(key)

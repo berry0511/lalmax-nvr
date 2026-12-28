@@ -97,6 +97,7 @@ type GroupWriter struct {
 }
 
 type groupWriteIntent struct {
+	revision *string
 	streamID string
 	on       bool
 }
@@ -201,13 +202,23 @@ func (w *GroupWriter) SetWriting(cameraID string, on bool) {
 
 // SetStreamWriting scopes the switch to the binding it was computed for.
 func (w *GroupWriter) SetStreamWriting(cameraID, streamID string, on bool) {
+	w.setWriting(cameraID, streamID, nil, on)
+}
+
+// SetBoundWriting prevents a deferred intent from crossing a rebind (including ABA).
+func (w *GroupWriter) SetBoundWriting(cam config.CameraConfig, streamID string, on bool) {
+	revision := cam.BindingRevision
+	w.setWriting(cam.ID, streamID, &revision, on)
+}
+
+func (w *GroupWriter) setWriting(cameraID, streamID string, revision *string, on bool) {
 	if w == nil {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.desired[cameraID] = groupWriteIntent{streamID: streamID, on: on}
-	if s := w.sessions[cameraID]; s != nil && s.streamID == streamID {
+	w.desired[cameraID] = groupWriteIntent{streamID: streamID, revision: revision, on: on}
+	if s := w.sessions[cameraID]; s != nil && s.streamID == streamID && (revision == nil || *revision == s.bindingRevision) {
 		s.ingress.Lock()
 		defer s.ingress.Unlock()
 		if s.writing.Swap(on) != on {
@@ -334,16 +345,22 @@ func (w *GroupWriter) AttachCameraContext(ctx context.Context, cam config.Camera
 	)
 	defer span.End()
 
-	var group subscribeGroup
-	if !strings.HasPrefix(streamID, "jt-playback-") && w.groups != nil && (cam.Protocol == "voip" || w.Accepts(cam)) {
-		group, _ = w.groups.Find(streamID)
-	}
 	w.mu.Lock()
 	old := w.sessions[cam.ID]
 	w.mu.Unlock()
+	accepted := cam.Protocol == "voip" || w.Accepts(cam)
+	var group subscribeGroup
+	if !strings.HasPrefix(streamID, "jt-playback-") && w.groups != nil && (accepted || old != nil && old.canKeepLive(cam)) {
+		group, _ = w.groups.Find(streamID)
+	}
 	var liveHub *model.StreamHub
 	if old != nil {
 		if old.streamID == streamID && old.bindingRevision == cam.BindingRevision && old.group == group && !old.stopped() && old.audio == cam.AudioEnabled {
+			// Adaptive plans transfer disk ownership, not live subscribers.
+			if !accepted {
+				w.SetStreamWriting(cam.ID, streamID, false)
+				return
+			}
 			if !old.obs.Retired() || !w.wantStreamWrite(cam.ID, streamID) {
 				return
 			}
@@ -352,7 +369,7 @@ func (w *GroupWriter) AttachCameraContext(ctx context.Context, cam config.Camera
 		}
 		w.detachHeld(cam.ID)
 	}
-	if group == nil {
+	if group == nil || !accepted {
 		return
 	}
 	w.nextSubID++
@@ -390,7 +407,7 @@ func (w *GroupWriter) AttachCameraContext(ctx context.Context, cam config.Camera
 	allowed := cam.Protocol == "voip" || guard == nil || guard(cam.ID, streamID)
 	w.mu.Lock()
 	if intent, ok := w.desired[cam.ID]; ok && intent.streamID == streamID {
-		on = intent.on
+		on = intent.on && (intent.revision == nil || *intent.revision == cam.BindingRevision)
 	}
 	s.writing.Store(on && allowed)
 	if p, ok := recordaudio.Parse(w.g726Sources[streamID]); ok && s.audio && !s.audioOnly {
@@ -403,7 +420,7 @@ func (w *GroupWriter) AttachCameraContext(ctx context.Context, cam config.Camera
 	group.AddSubscriber(maxlogic.SubscriberInfo{
 		SubscriberID: s.subID,
 		Protocol:     "nvr-record",
-	}, &recSubscriber{s: s})
+	}, &recSubscriber{s: s, continuingLive: liveHub != nil})
 	slog.Info("recording subscriber attached", "camera_id", cam.ID, "stream_id", streamID, "writing", s.writing.Load())
 }
 
@@ -431,6 +448,13 @@ func (w *GroupWriter) detachHeld(cameraID string) {
 	}
 	s.halt()
 	<-s.done
+}
+
+// Only retain an existing live subscription, never start another disk
+// generation for a plan owned by the frame task.
+func (s *recSession) canKeepLive(cam config.CameraConfig) bool {
+	return cam.Enabled && CameraUsesGroupRecording(cam) && cam.ID == s.cameraID &&
+		config.IngestStreamID(cam) == s.streamID && cam.BindingRevision == s.bindingRevision && cam.AudioEnabled == s.audio
 }
 
 // Sync attaches groups that already exist and drops subscribers whose group is gone.
@@ -465,7 +489,7 @@ func (w *GroupWriter) SyncContext(ctx context.Context) {
 		current := true
 		if !s.voip && hasLookup {
 			cam, ok := w.camera(s.streamID)
-			current = ok && cam.ID == s.cameraID && w.Accepts(cam)
+			current = ok && cam.ID == s.cameraID && config.IngestStreamID(cam) == s.streamID && cam.BindingRevision == s.bindingRevision && (w.Accepts(cam) || s.canKeepLive(cam))
 		}
 		if !present || !current || s.stopped() {
 			w.detachHeld(s.cameraID)
@@ -613,11 +637,27 @@ func (w *GroupWriter) wantStreamWrite(id, streamID string) bool {
 }
 
 type recSubscriber struct {
-	s *recSession
+	s              *recSession
+	continuingLive bool
+	replaying      bool
+}
+
+// lalmax serializes these callbacks with OnMsg under the subscriber write lock.
+func (r *recSubscriber) OnReplayStart() { r.replaying = true }
+func (r *recSubscriber) OnReplayStop()  { r.replaying = false }
+
+func (r *recSubscriber) forwardSample(msg base.RtmpMsg) bool {
+	if !r.continuingLive || !r.replaying {
+		return true
+	}
+	// The cached GOP may already be in the adaptive MP4. There is no
+	// safe sample boundary within it: seed both decoders with headers only
+	// and let the new segment start on the next live random access frame.
+	return len(msg.Payload) >= 5 && msg.IsVideoKeySeqHeader() || len(msg.Payload) >= 2 && msg.IsAacSeqHeader()
 }
 
 func (r *recSubscriber) OnMsg(msg base.RtmpMsg) {
-	if r == nil || r.s == nil || r.s.stopped() {
+	if r == nil || r.s == nil || r.s.stopped() || !r.forwardSample(msg) {
 		return
 	}
 	// Serialize only the nonblocking sends. A drop belongs AFTER every

@@ -2,6 +2,7 @@ package recorder
 
 import (
 	"bytes"
+	"os"
 	"testing"
 	"time"
 
@@ -56,4 +57,100 @@ func TestRawProfileOwnership(t *testing.T) {
 	old()
 	require.True(t, pub.Send("camera", "gb96", 0, []byte{1}))
 	require.True(t, called)
+}
+
+func TestIssue259RawPause(t *testing.T) {
+	for _, fresh := range []bool{false, true} {
+		s, sink := queueFixture(t)
+		s.streamID = "raw-pause"
+		s.audio, s.requireAudio = true, true
+		s.queue = recordQueue(16)
+		p, _ := recordaudio.Parse("jt8:G726-32")
+		s.attachRaw(p)
+		w := &GroupWriter{sessions: map[string]*recSession{"A": s}, desired: map[string]groupWriteIntent{}}
+		var pub recordaudio.Publisher
+		send := func(ms int64, b byte) {
+			require.True(t, pub.Send(s.streamID, p.Protocol, ms, bytes.Repeat([]byte{b}, 80)))
+		}
+		send(0, 1)
+		w.SetStreamWriting("A", s.streamID, false)
+		send(20, 2)
+		w.SetStreamWriting("A", s.streamID, true)
+		sub := &recSubscriber{s: s}
+		sub.OnMsg(queueFrame(2000, true))
+		if fresh {
+			send(2000, 3)
+		}
+		sub.OnMsg(queueFrame(2040, false))
+		s.drain()
+		s.closeSegment()
+		s.unsubscribe()
+		if !fresh {
+			require.Empty(t, sink)
+			continue
+		}
+		require.Len(t, sink, 1)
+		data, err := os.ReadFile((<-sink).FilePath)
+		require.NoError(t, err)
+		a, err := g726.Read(bytes.NewReader(data), int64(len(data)))
+		require.NoError(t, err)
+		require.NotZero(t, a.Header.Gaps)
+		var markers []byte
+		require.NoError(t, a.Walk(func(_ g726.Packet, b []byte) error { markers = append(markers, b[0]); return nil }))
+		require.Equal(t, []byte{3}, markers)
+	}
+}
+
+func TestIssue259RawContinuity(t *testing.T) {
+	for _, mode := range []string{"continuous", "before", "between", "lost", "skipped", "jump"} {
+		t.Run(mode, func(t *testing.T) {
+			s, sink := queueFixture(t)
+			s.queue = recordQueue(32)
+			s.streamID = "raw-continuity"
+			s.audio, s.requireAudio = true, true
+			p, _ := recordaudio.Parse("jt8:G726-32")
+			s.attachRaw(p)
+			defer s.unsubscribe()
+			w := &GroupWriter{sessions: map[string]*recSession{"A": s}, desired: map[string]groupWriteIntent{}}
+			sub := &recSubscriber{s: s}
+			var pub recordaudio.Publisher
+			send := func(ms int) {
+				require.True(t, pub.Send(s.streamID, p.Protocol, int64(ms), bytes.Repeat([]byte{0x45}, 80)))
+			}
+			for i := 0; i < 3; i++ {
+				if (i == 0 && mode == "before") || (i == 1 && mode != "before" && mode != "continuous") {
+					w.SetStreamWriting("A", s.streamID, false)
+					if mode == "lost" || mode == "skipped" {
+						send(80)
+					}
+					w.SetStreamWriting("A", s.streamID, true)
+				}
+				for ms := 80 * i; ms < 80*(i+1); ms += 20 {
+					if ms%40 == 0 {
+						sub.OnMsg(queueFrame(uint32(ms), ms%80 == 0))
+					}
+					if ms == 80 && (mode == "lost" || mode == "jump") {
+						continue
+					}
+					send(ms)
+				}
+				s.drain()
+				if i != 0 || mode == "continuous" || mode == "before" {
+					s.closeSegment()
+				}
+			}
+			require.Len(t, sink, 3)
+			for i := 0; i < 3; i++ {
+				path := (<-sink).FilePath
+				var pcm bytes.Buffer
+				_, err := g726.DecodeSegment(path, &pcm)
+				if i > 0 && (mode == "lost" || mode == "skipped" || mode == "jump") {
+					require.ErrorIs(t, err, g726.ErrLegacy)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, 1280, pcm.Len())
+				}
+			}
+		})
+	}
 }

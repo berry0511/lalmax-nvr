@@ -17,6 +17,7 @@ import (
 	"github.com/lalmax-pro/lalmax-nvr/internal/model"
 	"github.com/lalmax-pro/lalmax-nvr/internal/observability"
 	"github.com/lalmax-pro/lalmax-nvr/internal/storage"
+	"github.com/lalmax-pro/lalmax-nvr/internal/transcode"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -554,7 +555,15 @@ func (m *TaskManager) ObservePublisher(ctx context.Context, streamID string, sta
 	m.mu.Lock()
 	fn := m.shouldRec
 	m.mu.Unlock()
-	if !recording.Decide(recording.Input{Stream: state, PlanActive: fn != nil && fn(streamID)}).EnsureTask {
+	// The callback combines plan and device event demand. Snapshot before
+	// evaluating it; buildRecorder checks the same binding after any waits.
+	// The publisher hook also kicks reconciliation for the new owner.
+	if fn == nil {
+		return
+	}
+	owner := m.streamOwner(streamID)
+	ctx = context.WithValue(ctx, eventBindingKey{}, eventBinding{owner.CameraID, owner.BindingRevision})
+	if !recording.Decide(recording.Input{Stream: state, PlanActive: fn(streamID)}).EnsureTask {
 		return
 	}
 	if err := m.Ensure(ctx, streamID); err != nil {
@@ -568,22 +577,33 @@ func (m *TaskManager) ObservePublisher(ctx context.Context, streamID string, sta
 func (m *TaskManager) retireStaleOwner(ctx context.Context, streamID string) (bool, error) {
 	m.mu.Lock()
 	rec, explicit := m.tasks[streamID], m.explicitDerived[streamID]
+	modeFn := m.planMode
 	m.mu.Unlock()
 	if rec == nil || explicit {
 		return false, nil
 	}
 	var ownerID, revision string
+	var adaptive bool
 	switch r := rec.(type) {
 	case *pullRecorder:
 		ownerID, revision = r.owner.CameraID, r.owner.BindingRevision
 	case *H264Recorder:
 		ownerID, revision = r.cfg.CameraID, r.cfg.BindingRevision
+		adaptive = r.cfg.Adaptive != nil
 	case *H265Recorder:
 		ownerID, revision = r.cfg.CameraID, r.cfg.BindingRevision
+		adaptive = r.cfg.Adaptive != nil
 	default:
 		return false, nil
 	}
+	// The gate belongs to the writer, not the upstream publisher. Replace
+	// only the observed writer when the plan crosses the adaptive boundary.
 	if current := m.streamOwner(streamID); ownerID == current.CameraID && revision == current.BindingRevision {
+		if modeFn != nil {
+			if mode, known := modeFn(streamID); known && adaptive != (mode == storage.RecordingModeAdaptive) {
+				return true, m.stop(ctx, streamID, "plan_mode_changed", rec)
+			}
+		}
 		return false, nil
 	}
 	return true, m.stop(ctx, streamID, ReasonUnbind, rec)
@@ -622,8 +642,34 @@ func (m *TaskManager) newRecorder(ctx context.Context, streamID string) (model.R
 	return m.buildRecorder(ctx, streamID, false)
 }
 
+// A missing audio codec alone can also mean a failed input. Only the exact
+// template revision that produced this stream may opt out of audio.
+func derivedMuted(ctx context.Context, db RecordingDB, origin storage.DerivedRecordingSource) (bool, error) {
+	reader, ok := db.(interface {
+		ListTranscodeProfiles(context.Context) ([]transcode.Profile, error)
+	})
+	if !ok || origin.ProfileID == "" || origin.ProfileRevision == 0 {
+		return false, nil
+	}
+	profiles, err := reader.ListTranscodeProfiles(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read derived recording profile: %w", err)
+	}
+	for _, p := range profiles {
+		if p.ID == origin.ProfileID && p.Revision == origin.ProfileRevision {
+			return p.Audio.Codec == "none", nil
+		}
+	}
+	return false, nil
+}
+
+var errEventRebound = errors.New("recording event binding changed")
+
 func (m *TaskManager) buildRecorder(ctx context.Context, streamID string, explicit bool) (model.Recorder, error) {
 	owner := m.streamOwner(streamID)
+	if !EventBindingMatches(ctx, owner.CameraID, owner.BindingRevision) {
+		return nil, errEventRebound
+	}
 	var derived *storage.DerivedRecordingSource
 	if explicit && m.db != nil {
 		origin, err := readDerived(ctx, m.db, owner.CameraID, streamID)
@@ -642,6 +688,16 @@ func (m *TaskManager) buildRecorder(ctx context.Context, streamID string, explic
 	adaptFn := m.adaptEvery
 	sourceTimeFn := m.sourceTime
 	m.mu.Unlock()
+	if derived != nil {
+		muted, err := derivedMuted(ctx, m.db, *derived)
+		if err != nil {
+			return nil, err
+		}
+		if muted {
+			owner.AudioEnabled = false
+			allowVideoOnly = true
+		}
+	}
 	preserveSourceTime := false
 	if sourceTimeFn != nil {
 		var err error

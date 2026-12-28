@@ -306,6 +306,11 @@ func (s *LalMaxServer) initHookSession() {
 		onHookSession := func(appName string, uniqueKey string, streamName string) logic.ICustomizeHookSessionContext {
 			key := maxlogic.NewStreamKey(appName, streamName)
 			group, created := maxlogic.GetGroupManagerInstance().GetOrCreateGroup(key, uniqueKey, s.hlssvr, s.conf.LogicConfig.GopCacheNum, s.conf.LogicConfig.SingleGopMaxFrameNum)
+			// A typed nil *Group would make the hook interface non-nil and
+			// dispatch OnMsg/OnStop to a missing group.
+			if group == nil {
+				return nil
+			}
 			group.BindActiveHook(key, func(activeKey maxlogic.StreamKey) {
 				if s.notifyHub == nil || !activeKey.Valid() {
 					return

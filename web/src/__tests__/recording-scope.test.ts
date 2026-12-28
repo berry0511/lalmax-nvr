@@ -6,14 +6,16 @@ import { apiRequest } from '$lib/api/client';
 import { listRecordings, getRecordingsTimeline, getVodPlaylistUrl, getVodExportUrl } from '$lib/api/recordings';
 
 const loadSource = vi.hoisted(() => vi.fn());
+const events = vi.hoisted(() => new Map<string, (name: string, data: unknown) => void>());
 vi.mock('hls.js', () => ({
   default: class {
     static isSupported() { return true; }
-    static Events = {};
+    static Events = { LEVEL_LOADED: 'level', MANIFEST_PARSED: 'parsed', ERROR: 'error' };
+    static ErrorDetails = { FRAG_LOAD_ERROR: 'frag' };
     loadSource = loadSource;
     attachMedia() {}
-    on() {}
-    destroy() {}
+    on(name: string, handler: (name: string, data: unknown) => void) { events.set(name, handler); }
+    destroy() { events.clear(); }
   },
 }));
 
@@ -70,4 +72,94 @@ it('applies the same explicit stream scope to list, timeline, playback and expor
     expect(q.get('archived')).toBe('true');
     expect(q.get('stream_id')).toBe('a&b');
   }
+});
+
+it('clears export marks on date changes and limits elapsed time on a fall-back day', async () => {
+  const view = render(Recordings);
+  await waitFor(() => expect(apiRequest).toHaveBeenCalled());
+  const date = view.container.querySelector('#date-select')!;
+  await fireEvent.input(date, { target: { value: '2026-11-01' } });
+  const slider = view.getByRole('slider', { name: 'Timeline' });
+  const hours = (+new Date(2026,10,2) - +new Date(2026,10,1)) / 3600000;
+  vi.spyOn(slider, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, hours*100, 48));
+  const open = vi.spyOn(window, 'open').mockReturnValue(null);
+  const submit = () => fireEvent.click(view.getByText(t('recordings.page.export')));
+  const mark = async (a:number,b:number) => {
+    await fireEvent.click(slider, { altKey:true, clientX:a*100 });
+    await fireEvent.click(slider, { altKey:true, shiftKey:true, clientX:b*100 });
+  };
+  if (hours === 25) {
+    await mark(0,24.5);
+    await submit();
+    expect(open).not.toHaveBeenCalled();
+    await mark(0,24);
+    await submit();
+    expect(open).toHaveBeenCalledOnce();
+    open.mockClear();
+    await fireEvent.input(date, { target: { value: '2026-10-31' } });
+    await fireEvent.input(date, { target: { value: '2026-11-01' } });
+  }
+  await mark(hours-0.75,hours-0.25);
+  await submit();
+  expect(open).toHaveBeenCalledOnce();
+  await fireEvent.input(date, { target: { value: '2026-11-02' } });
+  await submit();
+  expect(open).toHaveBeenCalledOnce();
+});
+
+it.each(['plan', 'stream'])('does not use the logical %s ID as a physical stream filter', async kind => {
+  const api = await import('$lib/api');
+  vi.spyOn(api, 'listRecordingSources').mockResolvedValue([{ id: 'feed', name: 'feed', kind: kind as 'plan' | 'stream', stream_id: 'feed', enabled: true }]);
+  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+  const view = render(Recordings);
+  await fireEvent.click(await view.findByText('feed'));
+  await waitFor(() => {
+    const urls = vi.mocked(apiRequest).mock.calls.map(([path]) => new URL(path, 'http://localhost'));
+    for (const path of ['/recordings', '/recordings/timeline']) {
+      const q = urls.filter(u => u.pathname === path).at(-1)?.searchParams;
+      expect(q?.get('camera_id')).toBe('feed');
+      expect(q?.has('stream_id')).toBe(false);
+    }
+  });
+  const slider = view.getByRole('slider', { name: 'Timeline' });
+  vi.spyOn(slider, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 240, 48));
+  await fireEvent.click(slider, { altKey: true, clientX: 10 });
+  await fireEvent.click(slider, { altKey: true, shiftKey: true, clientX: 20 });
+  const open = vi.spyOn(window, 'open').mockReturnValue(null);
+  await fireEvent.click(view.getByText(t('recordings.page.export')));
+  await fireEvent.click(view.getByText(t('recordings.continuousPlay')));
+  await waitFor(() => expect(loadSource).toHaveBeenCalled());
+  for (const url of [open.mock.calls[0][0], loadSource.mock.calls[0][0]]) {
+    expect(String(url)).toContain('feed');
+    expect(String(url)).not.toContain('stream_id=');
+  }
+
+  const video = view.container.querySelector('video')!;
+  Object.defineProperty(video, 'readyState', { value: 1 });
+  const start = new URL(loadSource.mock.calls[0][0], 'http://localhost').searchParams.get('start')!;
+  const at = Date.parse(start);
+  function manifest(merged: boolean) {
+    events.get('parsed')!('parsed', {});
+    const fragments = [0, 1].map(i => ({
+      start: i * 60, duration: 60, programDateTime: at + i * 60000,
+      relurl: '/api/cameras/feed/playback/' + (merged ? 'new' : ['A', 'B'][i]) +
+        '/f' + (merged && i ? '60-119' : '0-59') + '.m4s' + (merged ? '?resume_from=A' : ''),
+    }));
+    events.get('level')!('level', { details: { fragments } });
+  }
+  manifest(false);
+  video.currentTime = 12.5;
+  await fireEvent.timeUpdate(video);
+  play.mockClear();
+  events.get('error')!('error', { fatal: true, details: 'frag', response: { code: 404 } });
+  video.currentTime = 0;
+  await fireEvent.emptied(video);
+  await waitFor(() => expect(loadSource).toHaveBeenCalledTimes(2));
+  const retry = new URL(loadSource.mock.calls[1][0], 'http://localhost');
+  expect(retry.searchParams.has('stream_id')).toBe(false);
+  expect(retry.searchParams.get('resume_from')).toBe('A');
+  expect(retry.searchParams.get('resume_ms')).toBe(String(at + 12500));
+  manifest(true);
+  expect(video.currentTime).toBe(12.5);
+  expect(play).toHaveBeenCalledOnce();
 });

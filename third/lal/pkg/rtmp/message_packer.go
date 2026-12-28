@@ -203,16 +203,19 @@ func (packer *MessagePacker) writePublish(writer io.Writer, appName string, stre
 }
 
 func (packer *MessagePacker) writeOnStatusPublish(writer io.Writer, streamid int) error {
+	return packer.writePublishStatus(writer, streamid, "status", "NetStream.Publish.Start", "Start publishing")
+}
+
+func (packer *MessagePacker) writePublishStatus(writer io.Writer, streamid int, level, code, description string) error {
 	packer.b.ModWritePos(12)
 
-	// 105
 	_ = Amf0.WriteString(packer.b, "onStatus")
 	_ = Amf0.WriteNumber(packer.b, 0)
 	_ = Amf0.WriteNull(packer.b)
 	objs := []ObjectPair{
-		{Key: "level", Value: "status"},
-		{Key: "code", Value: "NetStream.Publish.Start"},
-		{Key: "description", Value: "Start publishing"},
+		{Key: "level", Value: level},
+		{Key: "code", Value: code},
+		{Key: "description", Value: description},
 	}
 	_ = Amf0.WriteObject(packer.b, objs)
 

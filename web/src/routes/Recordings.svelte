@@ -7,7 +7,7 @@
   import { showToast } from '$lib/toast';
   import { t } from '$lib/i18n';
   import { loadGBChannelNames, cameraDisplayName, type ChannelNames } from '$lib/gb-channel-names';
-  import { wallMsToHour, wallMsToMediaOffset, mediaOffsetToWallMs, vodClips, dayStartFromISO } from '$lib/playback';
+  import { wallMsToHour, localHourLabel, dayStartFromISO } from '$lib/playback';
   import { Trash2, Download, ChevronLeft, ChevronRight, Calendar, AlertCircle, Play, Search, Video, Lock, Unlock } from 'lucide-svelte';
   import Timeline from '$lib/components/Timeline.svelte';
   import InlinePlayer from '$lib/components/InlinePlayer.svelte';
@@ -29,7 +29,8 @@
   let selectedRecording = $state<Recording | null>(null);
   let deleteConfirm = $state<Recording | null>(null);
   let continuousPlay = $state(false);
-  let vodSeekMs = $state(0);
+  let vodSequence = $state(0);
+  let vodTarget = $state<{ wallMs: number; id: string }>();
   let cameraQuery = $state('');
   let formatFilter = $state('');
   let mergedFilter = $state('');
@@ -52,19 +53,21 @@
 
   let selectedCamera = $derived(cameras.find(c => c.id === selectedCameraId));
   let selectedSource = $derived(recordingSources.find(s => s.id === selectedCameraId));
-  // A camera owns history across rebindings. Only explicit stream selections
-  // should narrow it to a single stream.
+  // Catalog IDs are logical owners, not physical outputs. A plan or standalone
+  // stream may have recorded under a different transcoder output ID.
   let scope = $derived({
     archived: selectedCamera?.archived ?? selectedSource?.archived ?? false,
-    stream_id: selectedCamera || selectedSource?.kind === 'camera' ? undefined : selectedSource?.stream_id,
   });
   let loadVersion = 0;
   let dayRange = $derived.by(() => {
-    const start = new Date(selectedDate);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(selectedDate);
+    const start = dayStartFromISO(selectedDate);
+    const end = dayStartFromISO(selectedDate);
     end.setHours(23, 59, 59, 999);
-    return { start: start.toISOString(), end: end.toISOString() };
+    return { start: start.toISOString(), end: end.toISOString(), hours: (end.getTime() + 1 - start.getTime()) / 3600000 };
+  });
+
+  $effect(() => {
+    if (selectedHour >= dayRange.hours) selectedHour = -1;
   });
 
   let visibleCameras = $derived(
@@ -90,8 +93,8 @@
       if (mergedFilter === 'true' && !r.merged) return false;
       if (mergedFilter === 'false' && r.merged) return false;
       if (selectedHour >= 0) {
-        const hour = new Date(r.started_at).getHours();
-        if (hour !== selectedHour) return false;
+        const from = Date.parse(dayRange.start) + selectedHour * 3600000;
+        if (Date.parse(r.started_at) >= from + 3600000 || Date.parse(r.ended_at) <= from) return false;
       }
       return true;
     })
@@ -118,13 +121,13 @@
   }
 
   function prevDay() {
-    const d = new Date(selectedDate);
+    const d = dayStartFromISO(selectedDate);
     d.setDate(d.getDate() - 1);
     selectedDate = formatDateForInput(d);
   }
 
   function nextDay() {
-    const d = new Date(selectedDate);
+    const d = dayStartFromISO(selectedDate);
     d.setDate(d.getDate() + 1);
     selectedDate = formatDateForInput(d);
   }
@@ -167,10 +170,8 @@
     unifiedClips = [];
 
     try {
-      const dayStart = new Date(selectedDate);
-      dayStart.setHours(0, 0, 0, 0);
-      const dayEnd = new Date(selectedDate);
-      dayEnd.setHours(23, 59, 59, 999);
+      const dayStart = new Date(dayRange.start);
+      const dayEnd = new Date(dayRange.end);
 
       const response = await listRecordings({
         camera_id: selectedCameraId,
@@ -285,17 +286,15 @@
     const wallMs = startMs + offsetSec * 1000;
     playheadHour = wallMsToHour(wallMs, dayStartFromISO(selectedDate));
     if (continuousPlay) {
-      const mapped = wallMsToMediaOffset(vodClips(recordings), wallMs);
-      vodSeekMs = mapped?.mediaMs || 0;
+      vodSequence++;
+      vodTarget = { wallMs, id: recording.id };
     } else {
       inlineSeekSec = offsetSec;
     }
   }
 
-  function handleVodTime(mediaMs: number) {
-    const clips = vodClips(recordings);
-    if (!clips.length || !Number.isFinite(mediaMs)) return;
-    playheadHour = wallMsToHour(mediaOffsetToWallMs(clips, mediaMs), dayStartFromISO(selectedDate));
+  function handleVodTime(wallMs: number) {
+    playheadHour = wallMsToHour(wallMs, dayStartFromISO(selectedDate));
   }
 
   function handleInlineTime(offsetSec: number) {
@@ -407,15 +406,32 @@
     }
   }
 
+  $effect(() => {
+    // Elapsed hours are meaningful only for the original day and source.
+    void selectedDate;
+    void selectedCameraId;
+    void scope.archived;
+    void sourceFilter;
+    markInHour = markOutHour = -1;
+  });
+
   function exportClip() {
     if (!selectedCameraId || markInHour < 0 || markOutHour <= markInHour) {
       showToast(t('recordings.page.exportHint'), 'error');
       return;
     }
-    const start = new Date(selectedDate);
-    start.setHours(0, 0, 0, 0);
+    const start = dayStartFromISO(selectedDate);
     const from = new Date(start.getTime() + markInHour * 3600000);
     const to = new Date(start.getTime() + markOutHour * 3600000);
+    const elapsed = to.getTime() - from.getTime();
+    if (!(elapsed > 0 && from.getTime() >= Date.parse(dayRange.start) && to.getTime() <= Date.parse(dayRange.end) + 1)) {
+      showToast(t('recordings.page.exportHint'), 'error');
+      return;
+    }
+    if (elapsed > 24 * 3600000) {
+      showToast(t('recordings.page.exportLimit'), 'error');
+      return;
+    }
     window.open(getVodExportUrl(selectedCameraId, from.toISOString(), to.toISOString(), scope), '_blank');
   }
 
@@ -441,6 +457,7 @@
 
   $effect(() => {
     const _ = [selectedCameraId, selectedDate, scope];
+    vodTarget = undefined;
     if (selectedCameraId) {
       loadRecordings();
     }
@@ -488,8 +505,8 @@
       </button>
       <select id="hour-select" class="input hour-input" bind:value={selectedHour}>
         <option value={-1}>{t('recordings.page.allHours')}</option>
-        {#each Array(24) as _, h}
-          <option value={h}>{String(h).padStart(2, '0')}:00</option>
+        {#each Array(Math.ceil(dayRange.hours)) as _, h}
+          <option value={h}>{localHourLabel(Date.parse(dayRange.start), h)}</option>
         {/each}
       </select>
       <select class="input hour-input" bind:value={playbackRate} title={t('recordings.page.speed')}>
@@ -614,9 +631,11 @@
           {scope}
           start={dayRange.start}
           end={dayRange.end}
-          seekToMs={vodSeekMs}
+          seekWallMs={vodTarget?.wallMs}
+          seekRecordingId={vodTarget?.id}
+          seekSequence={vodSequence}
           {playbackRate}
-          onTime={handleVodTime}
+          onWallTime={handleVodTime}
           embedded
         />
       {:else if selectedRecording}
@@ -707,6 +726,8 @@
   <div class="timeline-pane">
     {#if selectedCameraId}
       <Timeline
+        windowStart={dayRange.start}
+        windowEnd={dayRange.end}
         recordings={visibleTimeline.length ? visibleTimeline : recordings}
         selectedRecording={selectedRecording ?? undefined}
         {selectedHour}

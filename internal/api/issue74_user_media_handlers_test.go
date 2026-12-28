@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/lalmax-pro/lalmax-nvr/internal/camera"
 	"github.com/lalmax-pro/lalmax-nvr/internal/config"
 	"github.com/lalmax-pro/lalmax-nvr/internal/jt808"
 	"github.com/lalmax-pro/lalmax-nvr/internal/media"
+	"github.com/lalmax-pro/lalmax-nvr/internal/merge"
 	"github.com/lalmax-pro/lalmax-nvr/internal/middleware"
 	"github.com/lalmax-pro/lalmax-nvr/internal/model"
 	"github.com/lalmax-pro/lalmax-nvr/internal/muxer"
@@ -1614,4 +1616,197 @@ func TestIssue74VODUnsupportedAudioOffersOriginalDownload(t *testing.T) {
 	rr := doRequest(t, h.Routes(), "GET", "/api/recordings/rec-g711/download", nil, "", "")
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 	require.NotEmpty(t, rr.Body.Bytes())
+}
+
+func TestIssue259MidnightPlaylist(t *testing.T) {
+	h, db := um74NewHandler(t)
+	midnight := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	for i, id := range []string{"before", "after", "missing"} {
+		path := filepath.Join(dir, id+".mp4")
+		if id != "missing" {
+			um74WriteSegment(t, path, 2)
+		}
+		um74SeedRecording(t, db, id, "cam", path, model.FormatH264, midnight.Add(time.Duration(2*i-1)*time.Second), 2*time.Second)
+	}
+	rr := doRequest(t, h.Routes(), "GET", "/api/cameras/cam/playback/playlist.m3u8"+um74VODQuery(midnight, midnight.Add(time.Hour)), nil, "", "")
+	require.Equal(t, http.StatusOK, rr.Code)
+	body := rr.Body.String()
+	require.Contains(t, body, "#EXT-X-PROGRAM-DATE-TIME:2026-01-01T23:59:59Z")
+	require.Contains(t, body, "#EXT-X-PROGRAM-DATE-TIME:2026-01-02T00:00:01Z")
+	require.Equal(t, 2, strings.Count(body, "#EXTINF:2.000,"))
+	require.NotContains(t, body, "missing")
+}
+
+func TestIssue259ArchivePass(t *testing.T) {
+	db, store := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.UpsertCamera(ctx, "cam", "Test", "rtsp", "", "rtsp://localhost/test", "", "", true, "", "", ""))
+	start := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	for i := 0; i < 2; i++ {
+		path := filepath.Join(store.RootDir(), strconv.Itoa(i)+".mp4")
+		um74WriteSegment(t, path, 1)
+		um74SeedRecording(t, db, strconv.Itoa(i), "cam", path, model.FormatH264, start.Add(time.Duration(i)*time.Second), time.Second)
+	}
+	cfg := &config.Config{
+		Cameras: []config.CameraConfig{{ID: "cam", Protocol: "rtsp", Encoding: "h264", Enabled: true}},
+		Merge:   config.MergeConfig{Enabled: true, MinSegmentAge: "1m", BatchLimit: 2, MinSegmentsToMerge: 2},
+	}
+	mm := merge.NewMergeManager(db, store, func() config.MergeConfig { return cfg.Merge }, func(string) *config.MergeConfig { return nil }, nil)
+	cm := camera.NewCameraManager(cfg, store, db, "", mm)
+	require.NoError(t, cm.ArchiveCamera(ctx, "cam"))
+	archived := true
+	rows, err := db.ListRecordings(ctx, model.RecordingFilter{CameraID: "cam", Archived: &archived})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.True(t, rows[0].Merged)
+	require.FileExists(t, rows[0].FilePath)
+	require.Equal(t, 2, rows[0].FrameCount)
+}
+
+func TestIssue259InterleavedMerge(t *testing.T) {
+	for _, mode := range []string{"active", "archive"} {
+		t.Run(mode, func(t *testing.T) {
+			db, store := setupTestDB(t)
+			ctx := context.Background()
+			require.NoError(t, db.UpsertCamera(ctx, "cam", "Test", "rtsp", "", "rtsp://localhost/test", "", "", true, "", "", ""))
+			start := time.Now().UTC().Truncate(time.Hour).Add(-48 * time.Hour)
+			for i := 0; i < 4; i++ {
+				id := strconv.Itoa(i)
+				path := filepath.Join(store.RootDir(), id+".mp4")
+				um74WriteSegment(t, path, 1)
+				at := start.Add(time.Duration(i/2)*time.Second + time.Duration(i%2)*5*time.Millisecond)
+				require.NoError(t, db.InsertRecording(ctx, &model.Recording{ID: id, CameraID: "cam", StreamID: []string{"main", "derived"}[i%2], FilePath: path, Format: model.FormatH264, StartedAt: at, EndedAt: at.Add(time.Second), Duration: 1, MergeStatus: "none"}))
+			}
+			cfg := &config.Config{Cameras: []config.CameraConfig{{ID: "cam", Protocol: "rtsp", Encoding: "h264", Enabled: true}}, Merge: config.MergeConfig{Enabled: true, MinSegmentAge: "1h", BatchLimit: 10, MinSegmentsToMerge: 2}}
+			mm := merge.NewMergeManager(db, store, func() config.MergeConfig { return cfg.Merge }, func(string) *config.MergeConfig { return nil }, nil)
+			archived := mode == "archive"
+			if archived {
+				require.NoError(t, camera.NewCameraManager(cfg, store, db, "", mm).ArchiveCamera(ctx, "cam"))
+			} else {
+				require.NoError(t, mm.RunOnce(ctx))
+			}
+			rows, err := db.ListRecordings(ctx, model.RecordingFilter{CameraID: "cam", Archived: &archived})
+			require.NoError(t, err)
+			require.Len(t, rows, 2)
+			require.ElementsMatch(t, []string{"main", "derived"}, []string{rows[0].StreamID, rows[1].StreamID})
+			for _, row := range rows {
+				require.True(t, row.Merged)
+				require.FileExists(t, row.FilePath)
+				require.Equal(t, 2, row.FrameCount)
+			}
+		})
+	}
+}
+
+func TestIssue259PendingPerStream(t *testing.T) {
+	db, store := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.UpsertCamera(ctx, "cam", "Test", "rtsp", "", "rtsp://localhost/test", "", "", true, "", "", ""))
+	at := time.Now().UTC().Truncate(time.Hour).Add(-48 * time.Hour)
+	for _, id := range []string{"main", "derived"} {
+		path := filepath.Join(store.RootDir(), id+".mp4")
+		um74WriteSegment(t, path, 1)
+		require.NoError(t, db.InsertRecording(ctx, &model.Recording{ID: id, CameraID: "cam", StreamID: id, FilePath: path, Format: model.FormatH264, StartedAt: at, EndedAt: at.Add(time.Second), Duration: 1, MergeStatus: "none"}))
+	}
+	cfg := config.MergeConfig{Enabled: true, MinSegmentAge: "1h", BatchLimit: 10, MinSegmentsToMerge: 2}
+	mm := merge.NewMergeManager(db, store, func() config.MergeConfig { return cfg }, func(string) *config.MergeConfig { return nil }, nil)
+	for i := 0; i < 3; i++ {
+		require.Zero(t, mm.PendingCounts(ctx)["cam"])
+		require.NoError(t, mm.RunOnce(ctx))
+		for _, id := range []string{"main", "derived"} {
+			require.FileExists(t, filepath.Join(store.RootDir(), id+".mp4"))
+		}
+	}
+	rows, err := db.ListRecordings(ctx, model.RecordingFilter{CameraID: "cam"})
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+}
+
+func TestIssue259UnlockMerge(t *testing.T) {
+	db, store := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.UpsertCamera(ctx, "cam", "Test", "rtsp", "", "rtsp://localhost/test", "", "", true, "", "", ""))
+	start := time.Now().UTC().Truncate(time.Hour).Add(-48 * time.Hour)
+	for i, id := range []string{"A", "B"} {
+		path := filepath.Join(store.RootDir(), id+".mp4")
+		um74WriteSegment(t, path, 1)
+		at := start.Add(time.Duration(i) * time.Second)
+		require.NoError(t, db.InsertRecording(ctx, &model.Recording{ID: id, CameraID: "cam", StreamID: "main", FilePath: path, Format: model.FormatH264, StartedAt: at, EndedAt: at.Add(time.Second), Duration: 1, MergeStatus: "pending"}))
+	}
+	cfg := config.MergeConfig{Enabled: true, MinSegmentAge: "1h", BatchLimit: 10, MinSegmentsToMerge: 2}
+	mm := merge.NewMergeManager(db, store, func() config.MergeConfig { return cfg }, func(string) *config.MergeConfig { return nil }, nil)
+	require.NoError(t, db.SetRecordingLocked(ctx, "B", true))
+	require.NoError(t, mm.RunOnce(ctx))
+	rows, err := db.ListRecordings(ctx, model.RecordingFilter{CameraID: "cam"})
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	for _, row := range rows {
+		require.Equal(t, model.MergeStatusPending, row.MergeStatus)
+		require.FileExists(t, row.FilePath)
+	}
+	require.NoError(t, db.SetRecordingLocked(ctx, "B", false))
+	for i := 0; i < 3; i++ {
+		require.NoError(t, mm.RunOnce(ctx))
+	}
+	rows, err = db.ListRecordings(ctx, model.RecordingFilter{CameraID: "cam"})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.True(t, rows[0].Merged)
+	require.Equal(t, 2, rows[0].FrameCount)
+	require.FileExists(t, rows[0].FilePath)
+}
+
+func TestIssue259MergeResume(t *testing.T) {
+	db, store := setupTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.UpsertCamera(ctx, "cam", "Test", "rtsp", "", "rtsp://localhost/test", "", "", true, "", "", ""))
+	start := time.Now().UTC().Truncate(time.Hour).Add(-48 * time.Hour)
+	for i, id := range []string{"A", "B"} {
+		path := filepath.Join(store.RootDir(), id+".mp4")
+		um74WriteSegment(t, path, 60)
+		at := start.Add(time.Duration(i) * time.Minute)
+		require.NoError(t, db.InsertRecording(ctx, &model.Recording{ID: id, CameraID: "cam", StreamID: "transcoded", FilePath: path, Format: model.FormatH264, StartedAt: at, EndedAt: at.Add(time.Minute), Duration: 60, MergeStatus: "none"}))
+	}
+	routes := TestHandler(db, store).Routes()
+	get := func(path string) string {
+		t.Helper()
+		rr := doRequest(t, routes, "GET", path, nil, "", "")
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		return rr.Body.String()
+	}
+	base := "/api/cameras/cam/playback/"
+	playlist := base + "playlist.m3u8" + um74VODQuery(start, start.Add(2*time.Minute))
+	before := get(playlist)
+	require.Equal(t, 2, strings.Count(before, "#EXTINF:60.000,"))
+	old := base + "A/f0-59.m4s"
+	require.Contains(t, before, old)
+	cfg := config.MergeConfig{Enabled: true, MinSegmentAge: "1h", BatchLimit: 10, MinSegmentsToMerge: 2}
+	mm := merge.NewMergeManager(db, store, func() config.MergeConfig { return cfg }, func(string) *config.MergeConfig { return nil }, nil)
+	require.NoError(t, mm.RunOnce(ctx))
+	require.Equal(t, http.StatusNotFound, doRequest(t, routes, "GET", old, nil, "", "").Code)
+	at := start.Add(12500 * time.Millisecond)
+	retry := playlist + "&resume_from=A&resume_ms=" + strconv.FormatInt(at.UnixMilli(), 10)
+	after := get(retry)
+	require.Contains(t, after, "resume_from=A")
+	require.NotContains(t, get(playlist), "resume_from=")
+	for _, suffix := range []string{"&stream_id=other", "&archived=true"} {
+		require.NotContains(t, get(retry+suffix), "resume_from=")
+	}
+	require.NotContains(t, get(strings.Replace(retry, "resume_from=A", "resume_from=B", 1)), "resume_from=")
+	id, err := db.ResolveMergeResume(ctx, "cam", "", false, "A", at)
+	require.NoError(t, err)
+	require.NotEmpty(t, id)
+	var fragments int
+	for _, line := range strings.Split(after, "\n") {
+		if strings.HasPrefix(line, base+id+"/") && strings.Contains(line, ".m4s") {
+			get(line)
+			fragments++
+		}
+	}
+	require.Equal(t, 2, fragments)
+	require.Contains(t, after, base+id+"/")
+	_, err = db.ArchiveAllRecordings(ctx, "cam")
+	require.NoError(t, err)
+	require.NotContains(t, get(retry+"&archived=true"), "resume_from=")
 }

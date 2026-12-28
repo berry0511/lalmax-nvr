@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/lalmax-pro/lalmax-nvr/internal/media"
 	"github.com/lalmax-pro/lalmax-nvr/internal/model"
 	"github.com/lalmax-pro/lalmax-nvr/internal/storage"
+	"github.com/lalmax-pro/lalmax-nvr/internal/transcode"
 	"github.com/q191201771/lal/pkg/avc"
 	"github.com/q191201771/lal/pkg/base"
 	maxlogic "github.com/q191201771/lalmax/logic"
@@ -122,7 +124,7 @@ func TestGroupWriterPublishesLiveFramesWithoutRecording(t *testing.T) {
 
 type singleGroup struct {
 	name  string
-	group *fakeGroup
+	group subscribeGroup
 }
 
 func (s singleGroup) Find(streamName string) (subscribeGroup, bool) {
@@ -541,4 +543,159 @@ func TestIssue259RapidWriterReturn(t *testing.T) {
 		seen[row.Source.WriterGeneration] = row.Source.Route
 	}
 	require.Equal(t, map[uint64]string{1: "embedded", 2: "frames", 3: "embedded"}, seen)
+}
+
+func TestIssue259MutedDerived(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		muted, stale bool
+		want         int
+	}{
+		{"explicit mute", true, false, 1}, {"unexpected audio loss", false, false, 0}, {"wrong revision", true, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			tasks, db, store, sub := reviewWriter(t, "derived")
+			p := transcode.DefaultProfile("ffmpeg")
+			p.Video = transcode.VideoSpec{Codec: "copy"}
+			if tc.muted {
+				p.Audio = transcode.AudioSpec{Codec: "none"}
+			}
+			p, err := db.SaveTranscodeProfile(ctx, p, 0)
+			require.NoError(t, err)
+			if tc.stale {
+				p.Revision++
+			}
+			require.NoError(t, db.SaveDerivedRecordingSource(ctx, storage.DerivedRecordingSource{PhysicalStreamID: "derived", SourceStreamID: "source", JobID: "job", Generation: 2, ProfileID: p.ID, ProfileRevision: p.Revision, VideoCodec: "h264"}))
+			require.NoError(t, tasks.EnsureDerived(ctx, "derived"))
+			for i, nal := range [][]byte{testSPS, testPPS, testIDR, testIDR, testIDR, testIDR} {
+				sub.ch <- media.MediaFrame{ReceivedAt: time.Now(), Kind: media.FrameVideo, Codec: "h264", IsKey: true, PTS: time.Duration(i) * 40 * time.Millisecond, Data: annexB(nal)}
+			}
+			require.Eventually(t, func() bool {
+				p := store.RecordingProgress("source", "derived")
+				return p != nil && p.Phase == "writing"
+			}, 3*time.Second, 5*time.Millisecond)
+			require.NoError(t, tasks.Stop(ctx, "derived", "stop"))
+			rows, err := db.ListRecordings(ctx, model.RecordingFilter{CameraID: "source", StreamID: "derived"})
+			require.NoError(t, err)
+			require.Len(t, rows, tc.want)
+			if tc.want > 0 {
+				require.FileExists(t, rows[0].FilePath)
+				require.False(t, rows[0].Source.AudioClock.Valid)
+			}
+		})
+	}
+}
+
+func TestIssue259LiveHandoff(t *testing.T)  { checkLiveHandoff(t, false, false) }
+func TestIssue259AdaptiveScan(t *testing.T) { checkLiveHandoff(t, true, false) }
+func TestIssue259DiskHandoff(t *testing.T)  { checkLiveHandoff(t, false, true) }
+func checkLiveHandoff(t *testing.T, scan, checkDisk bool) {
+
+	ctx := t.Context()
+	tasks, db, store, sub := reviewWriter(t, "source")
+	tasks.SetPlanMode(func(string) (string, bool) { return storage.RecordingModeAdaptive, true })
+	g, _ := maxlogic.NewComplexGroupManager().GetOrCreateGroup(maxlogic.NewStreamKey("live", "source"), "handoff", nil, 1, 256)
+	defer g.OnStop()
+	w := NewGroupWriter(store, db, nil, nil, time.Hour)
+	defer w.Close()
+	w.groups = singleGroup{name: "source", group: g}
+	w.SetLookup(func(string) (config.CameraConfig, bool) {
+		return config.CameraConfig{ID: "source", Protocol: "rtsp", Encoding: "h264", Enabled: true}, true
+	})
+	adaptive := false
+	w.SetAccept(func(config.CameraConfig) bool { return !adaptive })
+	w.Sync()
+	_, _, _, _, hub, _ := w.StreamInfo("source")
+	got := make(chan int64, 16)
+	require.NoError(t, hub.Subscribe("viewer", func(pts int64, _ [][]byte) { got <- pts }))
+	seq, err := avc.BuildSeqHeaderFromSpsPps(groupTestSPS, groupTestPPS)
+	require.NoError(t, err)
+	g.OnMsg(base.RtmpMsg{Header: base.RtmpHeader{MsgTypeId: base.RtmpTypeIdVideo}, Payload: seq})
+	marker := []byte{0x65, 0x88, 0x80, 0xba, 0xcd, 0x29}
+	send := func(ms uint32) {
+		msg := queueFrame(ms, ms != 2040)
+		if ms == 2000 && checkDisk {
+			msg = rtmpVideo(ms, 0, base.RtmpAvcPacketTypeNalu, true, naluAVCC(marker))
+		}
+		g.OnMsg(msg)
+		select {
+		case pts := <-got:
+			require.Equal(t, int64(ms), pts)
+		case <-time.After(time.Second):
+			t.Fatal("missing live frame", ms)
+		}
+	}
+	send(0)
+	adaptive = true
+	w.SetWriting("source", false)
+	require.NoError(t, tasks.Ensure(ctx, "source"))
+	send(1000)
+	feedReviewFrames(t, sub, store, "source")
+	if checkDisk {
+		tasks.TriggerAdaptive("source", time.Minute)
+		for _, ms := range []int{2000, 2040, 2080} {
+			nal := marker
+			if ms != 2000 {
+				nal = []byte{0x41, 0x88, 0x80}
+			}
+			sub.ch <- media.MediaFrame{ReceivedAt: time.Now(), Kind: media.FrameVideo, Codec: "h264", IsKey: ms == 2000, PTS: time.Duration(ms) * time.Millisecond, Data: annexB(nal)}
+		}
+		require.Eventually(t, func() bool { return len(sub.ch) == 0 }, time.Second, time.Millisecond)
+	}
+	send(2000)
+	send(2040)
+	if scan {
+		w.Sync()
+		w.Sync()
+		_, _, _, _, current, _ := w.StreamInfo("source")
+		require.Same(t, hub, current)
+	}
+	adaptive = false
+	require.NoError(t, tasks.Stop(ctx, "source", ReasonGroupHandoff))
+	w.SetWriting("source", true)
+	w.Sync()
+	send(3000)
+	send(4000)
+	w.Close()
+	rows, err := db.ListRecordings(ctx, model.RecordingFilter{CameraID: "source", StreamID: "source"})
+	require.NoError(t, err)
+	if checkDisk {
+		counts := map[string]int{}
+		for _, row := range rows {
+			data, e := os.ReadFile(row.FilePath)
+			require.NoError(t, e)
+			counts[row.Source.Route] += bytes.Count(data, naluAVCC(marker))
+		}
+		require.Equal(t, map[string]int{"frames": 1, "embedded": 0}, counts)
+	}
+	for _, row := range rows {
+		if row.Source.WriterGeneration == 3 && row.Source.Route == "embedded" {
+			require.FileExists(t, row.FilePath)
+			return
+		}
+	}
+	t.Fatal("missing resumed segment")
+}
+
+func TestIssue259GroupEventRebind(t *testing.T) {
+	store, err := storage.NewManager(t.TempDir())
+	require.NoError(t, err)
+	w := NewGroupWriter(store, nil, nil, nil, time.Hour)
+	t.Cleanup(w.Close)
+	w.groups = covFinder{names: []string{"live"}, groups: map[string]subscribeGroup{"live": &fakeGroup{}}}
+	cam := config.CameraConfig{ID: "camera", StreamID: "live", Protocol: "rtsp", Encoding: "h264", Enabled: true, BindingRevision: "new"}
+	old := cam
+	old.BindingRevision = "old"
+	w.SetBoundWriting(old, "live", true)
+	w.AttachCamera(cam)
+	attached, writing := w.State(cam.ID)
+	require.True(t, attached)
+	require.False(t, writing, "stale intent must not arm a new session")
+	w.SetBoundWriting(old, "live", true)
+	_, writing = w.State(cam.ID)
+	require.False(t, writing, "late event must not arm an attached replacement")
+	w.SetBoundWriting(cam, "live", true)
+	_, writing = w.State(cam.ID)
+	require.True(t, writing)
 }
