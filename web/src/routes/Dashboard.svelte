@@ -20,7 +20,8 @@
   import { t } from '$lib/i18n';
   import { loadGBChannelNames, gbDisplayName, cameraDisplayName, type ChannelNames } from '$lib/gb-channel-names';
   import { showToast } from '$lib/toast';
-  import { Loader2, AlertCircle, Video, VideoOff, X, Settings, ImageOff, CircleCheck, CirclePause, WifiOff, LayoutGrid, Plus, Search, Play } from 'lucide-svelte';
+  import { Loader2, AlertCircle, Video, VideoOff, X, Check, Undo2, ImageOff, CircleCheck, CirclePause, WifiOff, LayoutGrid, Plus, Play } from 'lucide-svelte';
+  import WallSourcePanel from '../components/WallSourcePanel.svelte';
   import PtzControl from '../components/PtzControl.svelte';
   import VideoPlayer from '../components/VideoPlayer.svelte';
   import WebRTCPlayer from '../components/WebRTCPlayer.svelte';
@@ -108,7 +109,6 @@
   }
 
   let wallSources = $derived(buildWallSources(allCameras, allStreams));
-  let sourceById = $derived(new Map(wallSources.map((source) => [source.id, source])));
   let streamById = $derived(new Map(
     wallSources.filter((source) => source.kind === 'stream' && source.stream).map((source) => [source.id, source.stream!]),
   ));
@@ -121,8 +121,7 @@
   let slotAssignments = $state<(string | null)[]>([null, null, null, null]);
   let pendingGridLayout = $state<GridLayout>(4);
   let pendingSlotAssignments = $state<(string | null)[]>([null, null, null, null]);
-  let editingSlotIndex = $state<number | null>(null);
-  let configSearchQuery = $state('');
+  let editingSlotIndex = $state(0);
 
   let cameraById = $derived(new Map(allCameras.map(c => [c.id, c])));
   let assignedCameraIds = $derived(
@@ -431,38 +430,163 @@
     }
   }
 
-  function openConfig(slotIndex: number | null = null) {
-    editingSlotIndex = slotIndex;
+  let pendingFit = $state<SavedLayout['fit']>('contain');
+  let currentLayout = $derived(configOpen ? pendingGridLayout : gridLayout);
+  let currentFit = $derived(configOpen ? pendingFit : fit);
+  let autoAdvance = $state(true);
+  let editHistory = $state<(SavedLayout & { selected: number })[]>([]);
+  let drag = $state<{ source: string } | { from: number } | null>(null);
+  let dropIndex = $state(-1);
+
+  function openConfig(slotIndex?: number) {
+    if (tourOn) toggleTour();
+    shrinkToGrid();
+    closePtz();
+    instantReplayId = null;
     pendingGridLayout = gridLayout;
     pendingSlotAssignments = [...slotAssignments];
-    configSearchQuery = '';
+    pendingFit = fit;
+    editingSlotIndex = slotIndex ?? Math.max(0, visibleSlots.indexOf(null));
+    editHistory = [];
     configOpen = true;
   }
 
-  function setPendingLayout(layout: GridLayout) {
-    pendingGridLayout = layout;
-    pendingSlotAssignments = normalizeSlots(layout, pendingSlotAssignments);
-    if (editingSlotIndex !== null && editingSlotIndex >= layout) editingSlotIndex = null;
+  function cancelConfig() {
+    if (applyingLayout) return;
+    endDrag();
+    editHistory = [];
+    configOpen = false;
   }
 
-  function assignCameraToSlot(slotIndex: number, cameraId: string | null) {
-    const next = [...pendingSlotAssignments];
-    next[slotIndex] = cameraId;
-    pendingSlotAssignments = next;
+  function checkpoint() {
+    if (editHistory.length >= 50) editHistory.shift();
+    editHistory.push({ layout: pendingGridLayout, slots: [...pendingSlotAssignments], fit: pendingFit, selected: editingSlotIndex });
+  }
+
+  function undo() {
+    const last = editHistory.pop();
+    if (!last) return;
+    pendingGridLayout = last.layout;
+    pendingSlotAssignments = last.slots;
+    pendingFit = last.fit;
+    editingSlotIndex = last.selected;
+  }
+
+  function editorKey(event: KeyboardEvent) {
+    if (!configOpen || applyingLayout || event.isComposing || event.defaultPrevented) return;
+    if (event.key === 'Escape') {
+      if (drag) endDrag();
+      else cancelConfig();
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z' && !event.shiftKey) {
+      if (event.target instanceof HTMLInputElement && event.target.type === 'search') return;
+      event.preventDefault();
+      undo();
+    }
+  }
+
+  function changeLayout(layout: GridLayout) {
+    if (!configOpen) return setGridLayout(layout);
+    if (layout === pendingGridLayout) return;
+    checkpoint();
+    pendingGridLayout = layout;
+    pendingSlotAssignments = normalizeSlots(layout, pendingSlotAssignments);
+    if (editingSlotIndex >= layout) editingSlotIndex = Math.max(0, pendingVisibleSlots.indexOf(null));
+  }
+
+  function toggleFit() {
+    const next = currentFit === 'contain' ? 'cover' : 'contain';
+    if (configOpen) {
+      checkpoint();
+      pendingFit = next;
+    } else {
+      fit = next;
+      saveLayout();
+    }
+  }
+
+  function assign(index: number, id: string | null) {
+    if (pendingSlotAssignments[index] !== id) {
+      checkpoint();
+      pendingSlotAssignments[index] = id;
+    }
+    editingSlotIndex = index;
+    if (!id || !autoAdvance) return;
+    const next = pendingVisibleSlots.indexOf(null, index + 1);
+    const first = next >= 0 ? next : pendingVisibleSlots.indexOf(null);
+    if (first >= 0) editingSlotIndex = first;
+  }
+
+  function fillEmpty(ids: string[]) {
+    if (!ids.length || !pendingVisibleSlots.includes(null)) return;
+    checkpoint();
+    let i = 0;
+    for (let index = 0; index < pendingGridLayout && i < ids.length; index++) {
+      if (!pendingSlotAssignments[index]) pendingSlotAssignments[index] = ids[i++];
+    }
+    const next = pendingVisibleSlots.indexOf(null);
+    if (next >= 0) editingSlotIndex = next;
+  }
+
+  function startDrag(event: DragEvent, item: NonNullable<typeof drag>) {
+    drag = item;
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'from' in item ? 'move' : 'copy';
+      event.dataTransfer.setData('text/plain', 'monitor-wall');
+    }
+  }
+
+  function endDrag() {
+    drag = null;
+    dropIndex = -1;
+  }
+
+  function drop(event: DragEvent, index: number) {
+    event.preventDefault();
+    const item = drag;
+    endDrag();
+    if (!item || applyingLayout) return;
+    if ('source' in item) return assign(index, item.source);
+    const from = item.from;
+    const slots = pendingSlotAssignments;
+    if (slots[from] === slots[index]) return;
+    checkpoint();
+    [slots[from], slots[index]] = [slots[index], slots[from]];
+    editingSlotIndex = index;
+  }
+
+  // Keep committed players mounted during edits, even when temporarily removed.
+  // Match by occurrence so the same source can appear in more than one cell.
+  function playerKey(slots: (string | null)[], index: number) {
+    const id = slots[index];
+    return id ? slots.slice(0, index).filter(value => value === id).length + ':' + id : 'empty:' + index;
+  }
+
+  let previewKeys = $derived(configOpen ? pendingVisibleSlots.map((_, i) => playerKey(pendingVisibleSlots, i)) : []);
+  let playingKeys = $derived(visibleSlots.map((_, i) => playerKey(visibleSlots, i)));
+
+  function cellPosition(index: number): string {
+    if (index < 0) return 'display:none';
+    if (pendingGridLayout === 6) {
+      // The first tile occupies the upper left 2×2 square.
+      if (index === 0) return 'grid-area:1 / 1 / span 2 / span 2';
+      if (index <= 2) return 'grid-area:' + index + ' / 3';
+      return 'grid-area:3 / ' + (index - 2);
+    }
+    const columns = Math.sqrt(pendingGridLayout);
+    return 'grid-area:' + (Math.floor(index / columns) + 1) + ' / ' + (index % columns + 1);
   }
 
   async function applyLayoutConfig() {
+    if (applyingLayout) return;
     applyingLayout = true;
     try {
-      const nextAssignments = [...pendingSlotAssignments];
-      const nextLayout = pendingGridLayout;
-      await loadCameraPlayURLs(getAssignedIds(nextAssignments.slice(0, nextLayout)));
-      gridLayout = nextLayout;
-      slotAssignments = nextAssignments;
-      shrinkToGrid();
+      await loadCameraPlayURLs(getAssignedIds(pendingVisibleSlots));
+      gridLayout = pendingGridLayout;
+      slotAssignments = [...pendingSlotAssignments];
+      fit = pendingFit;
       saveLayout();
+      editHistory = [];
       configOpen = false;
-      editingSlotIndex = null;
     } finally {
       applyingLayout = false;
     }
@@ -490,19 +614,22 @@
       case 'push':
         return t('streams.sourcePush');
       default:
-        return t('streams.sourceStream');
+        return source.stream?.source_type?.toUpperCase() || t('streams.sourceStream');
     }
   }
 
-  function filteredConfigSources(): WallSource[] {
-    const q = configSearchQuery.trim().toLowerCase();
-    if (!q) return wallSources;
-    return wallSources.filter((source) =>
-      source.name.toLowerCase().includes(q) ||
-      source.id.toLowerCase().includes(q) ||
-      wallSourceLabel(source).toLowerCase().includes(q)
-    );
-  }
+  let editorSources = $derived(configOpen ? wallSources.map(source => {
+    const stream = source.stream ?? (source.camera ? streamForCamera(source.camera) : undefined);
+    return {
+      id: source.id, name: source.name, kind: source.kind,
+      protocol: wallSourceLabel(source),
+      online: !!stream && getStreamStatus(stream) === 'online',
+      status: getStreamStatusBadge(stream).text,
+      snapshot: snapshotUrls[source.id],
+    };
+  }) : []);
+
+  let editorById = $derived(new Map(editorSources.map(source => [source.id, source])));
 
   async function loadWallStreams(): Promise<StreamInfo[]> {
     const pageSize = 100;
@@ -565,12 +692,6 @@
       stream.stream_id === camera.id ||
       stream.camera_id === camera.id
     );
-  }
-
-  function wallSourceStatus(source: WallSource): { label: string; badgeClass: string } {
-    const stream = source.stream || (source.camera ? streamForCamera(source.camera) : undefined);
-    const { text, class: badgeClass } = getStreamStatusBadge(stream);
-    return { label: text, badgeClass };
   }
 
   interface CameraProtocolDetail {
@@ -938,6 +1059,8 @@
   });
 </script>
 
+<svelte:window onkeydown={editorKey} />
+
 {#snippet inactiveStream(stream: StreamInfo)}
   <div class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/85 px-4 text-center">
     {#if getStreamStatus(stream) === 'waiting'}
@@ -956,8 +1079,8 @@
   <section class="flex h-full min-h-0 flex-col px-3 sm:px-4 lg:px-6 py-3 sm:py-4" aria-label={t('dashboard.title')}>
 
     <!-- Header -->
-    <div class="flex flex-wrap items-center justify-between gap-3 mb-3 sm:mb-4 shrink-0">
-      <h1 class="text-lg sm:text-xl font-bold th-text-primary flex items-center gap-2">
+    <div class="wall-toolbar flex items-center justify-between gap-2 mb-3 shrink-0">
+      <h1 class="text-lg font-bold th-text-primary flex items-center gap-2">
         <Video size={20} class="text-accent" />
         {t('dashboard.title')}
       </h1>
@@ -965,146 +1088,43 @@
         <div class="flex items-center gap-1 p-1 rounded-lg th-bg-tertiary border th-border" role="group" aria-label={t('dashboard.gridLayout')}>
           {#each LAYOUT_OPTIONS as layout}
             <button
-              class="layout-btn px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors {gridLayout === layout ? 'layout-btn-active' : 'th-text-secondary hover:th-text-primary'}"
-              onclick={() => setGridLayout(layout)}
+              class="layout-btn px-2.5 py-1.5 text-xs font-medium rounded-md {currentLayout === layout ? 'layout-btn-active' : 'th-text-secondary hover:th-text-primary'}"
+              onclick={() => changeLayout(layout)}
+              disabled={loading || applyingLayout}
+              aria-pressed={currentLayout === layout}
               title={t(`dashboard.layout${layout}`)}
-            >
-              {layout}
-            </button>
+            >{layout}</button>
           {/each}
         </div>
+        {#if !configOpen}
+          <button class="btn btn-sm {tourOn ? 'btn-primary' : 'btn-ghost'}" onclick={toggleTour}>
+            {t('dashboard.tour')}
+          </button>
+        {/if}
         <button
-          class="btn btn-sm {tourOn ? 'btn-primary' : 'btn-ghost'}"
-          onclick={toggleTour}
-          title={t('dashboard.tour')}
-        >
-          {t('dashboard.tour')}
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm {fit === 'cover' ? 'btn-primary' : 'btn-ghost'}"
-          aria-pressed={fit === 'cover'}
+          class="btn btn-sm {currentFit === 'cover' ? 'btn-primary' : 'btn-ghost'}"
+          aria-pressed={currentFit === 'cover'}
           title={t('dashboard.fillPictureHint')}
-          onclick={() => { fit = fit === 'cover' ? 'contain' : 'cover'; saveLayout(); }}
-        >
-          {t('dashboard.fillPicture')}
-        </button>
-        <button
-          class="btn btn-ghost p-2"
-          onclick={() => configOpen ? (configOpen = false) : openConfig(null)}
-          title={t('dashboard.configure')}
-        >
-          <Settings size={18} />
-        </button>
+          disabled={loading || applyingLayout}
+          onclick={toggleFit}
+        >{t('dashboard.fillPicture')}</button>
+        {#if configOpen}
+          <span class="text-xs th-text-secondary hidden lg:inline">{t('dashboard.placed')} {pendingVisibleSlots.filter(Boolean).length} / {pendingGridLayout}</span>
+          <button class="btn btn-ghost btn-sm" disabled={!editHistory.length || applyingLayout} onclick={undo} aria-keyshortcuts="Control+Z Meta+Z">
+            <Undo2 size={15} />{t('dashboard.undo')}
+          </button>
+          <button class="btn btn-outline btn-sm" disabled={applyingLayout} onclick={cancelConfig}>{t('common.cancel')}</button>
+          <button class="btn btn-primary btn-sm" disabled={applyingLayout} onclick={applyLayoutConfig}>
+            {#if applyingLayout}<Loader2 size={15} class="animate-spin" />{:else}<Check size={15} />{/if}
+            {t('dashboard.applyLayout')}
+          </button>
+        {:else}
+          <button class="btn btn-primary btn-sm" disabled={loading || !!error || !wallSources.length} onclick={() => openConfig()}>
+            <LayoutGrid size={15} />{t('dashboard.editLayout')}
+          </button>
+        {/if}
       </div>
     </div>
-
-    <!-- Layout configuration panel -->
-    {#if configOpen}
-      <div class="card p-4 mb-3 max-h-[45%] shrink-0 overflow-auto">
-        <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <div>
-            <h3 class="text-sm font-semibold th-text-primary">{t('dashboard.configureLayout')}</h3>
-            <p class="text-xs th-text-secondary mt-1">{t('dashboard.configureLayoutHint')}</p>
-          </div>
-          <div class="flex items-center gap-1 p-1 rounded-lg th-bg-tertiary border th-border">
-            {#each LAYOUT_OPTIONS as layout}
-              <button
-                class="layout-btn px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors {pendingGridLayout === layout ? 'layout-btn-active' : 'th-text-secondary hover:th-text-primary'}"
-                onclick={() => setPendingLayout(layout)}
-              >
-                {layout}
-              </button>
-            {/each}
-          </div>
-        </div>
-
-        <div class="grid gap-2 mb-4 {GRID_COLS_CLASS[pendingGridLayout]}">
-          {#each pendingVisibleSlots as cameraId, slotIndex}
-            {@const assigned = cameraId ? sourceById.get(cameraId) : null}
-            <button
-              type="button"
-              class="slot-config rounded-lg border th-border p-2 min-h-[72px] text-left w-full {editingSlotIndex === slotIndex ? 'slot-config-active' : ''} {pendingGridLayout === 6 && slotIndex === 0 ? 'col-span-2 row-span-2' : ''}"
-              onclick={() => { editingSlotIndex = slotIndex; }}
-            >
-              <div class="flex items-center justify-between gap-2 mb-1.5">
-                <span class="text-[10px] font-medium th-text-muted uppercase tracking-wide">
-                  {t('dashboard.slot', { index: slotIndex + 1 })}
-                </span>
-                {#if cameraId}
-                  <span
-                    role="button"
-                    tabindex="0"
-                    class="text-[10px] th-text-muted hover:th-color-danger"
-                    onclick={(e) => { e.stopPropagation(); assignCameraToSlot(slotIndex, null); }}
-                    onkeydown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); assignCameraToSlot(slotIndex, null); } }}
-                  >
-                    {t('dashboard.clearSlot')}
-                  </span>
-                {/if}
-              </div>
-              {#if assigned}
-                {@const sourceStatus = wallSourceStatus(assigned)}
-                <p class="text-sm th-text-primary truncate font-medium">{assigned.name}</p>
-                <div class="flex items-center gap-1.5 min-w-0">
-                  <p class="text-[10px] th-text-muted font-mono truncate">{assigned.id}</p>
-                  <span class="badge {sourceStatus.badgeClass} text-[9px] px-1 py-0.5 shrink-0">{sourceStatus.label}</span>
-                </div>
-              {:else}
-                <p class="text-xs th-text-muted">{t('dashboard.emptySlot')}</p>
-              {/if}
-            </button>
-          {/each}
-        </div>
-
-        <div class="relative mb-3">
-          <Search size={14} class="absolute left-3 top-1/2 -translate-y-1/2 th-text-muted" />
-          <input
-            type="search"
-            class="input w-full pl-9 text-sm"
-            placeholder={t('dashboard.searchCameras')}
-            bind:value={configSearchQuery}
-          />
-        </div>
-
-        <div class="space-y-1 max-h-52 overflow-y-auto mb-4 border th-border rounded-lg p-1">
-          {#if wallSources.length === 0}
-            <p class="text-sm th-text-muted text-center py-6">{t('dashboard.noCamerasAvailable')}</p>
-          {:else if filteredConfigSources().length === 0}
-            <p class="text-sm th-text-muted text-center py-6">{t('dashboard.noSearchResults')}</p>
-          {:else}
-            {#each filteredConfigSources() as source}
-              {@const sourceStatus = wallSourceStatus(source)}
-              <button
-                class="w-full flex items-center gap-2 px-2 py-2 rounded-md hover:bg-[var(--bg-tertiary)] transition-colors text-left"
-                onclick={() => {
-                  const target = editingSlotIndex ?? pendingVisibleSlots.findIndex(id => !id);
-                  const slotIndex = target >= 0 ? target : 0;
-                  assignCameraToSlot(slotIndex, source.id);
-                  editingSlotIndex = slotIndex;
-                }}
-              >
-                <LayoutGrid size={14} class="th-text-muted shrink-0" />
-                <span class="text-sm th-text-primary truncate">{source.name}</span>
-                <span class="ml-auto flex shrink-0 flex-col items-end gap-1">
-                  <span class="badge {sourceStatus.badgeClass} text-[9px] px-1 py-0.5">{sourceStatus.label}</span>
-                  <span class="text-xs th-text-muted">{wallSourceLabel(source)}</span>
-                </span>
-              </button>
-            {/each}
-          {/if}
-        </div>
-
-        <div class="flex justify-end gap-2">
-          <button class="btn btn-ghost text-sm px-3 py-1.5" onclick={() => { configOpen = false; editingSlotIndex = null; }}>
-            {t('common.dismiss')}
-          </button>
-          <button class="btn btn-primary text-sm px-3 py-1.5" onclick={applyLayoutConfig} disabled={applyingLayout}>
-            {applyingLayout ? t('common.loading') : t('dashboard.apply')}
-          </button>
-        </div>
-      </div>
-    {/if}
 
     <!-- Loading state -->
     {#if loading}
@@ -1127,7 +1147,7 @@
         <p class="th-text-secondary text-sm">{t('dashboard.noCamerasHint')}</p>
       </div>
     {:else}
-      {#if !hasAnyAssignment}
+      {#if !hasAnyAssignment && !configOpen}
         <div class="card px-4 py-3 mb-3 flex shrink-0 flex-wrap items-center justify-between gap-3">
           <p class="text-sm th-text-secondary">{t('dashboard.noAssignmentsHint')}</p>
           <button class="btn btn-primary text-sm px-3 py-1.5" onclick={() => openConfig(0)}>
@@ -1136,14 +1156,16 @@
         </div>
       {/if}
 
+      <div class="wall-workspace flex-1 min-h-0" class:editing={configOpen} inert={applyingLayout}>
       <div
-        class="monitor-grid grid min-h-0 flex-1 gap-1 sm:gap-2 {expandedCameraId ? 'grid-cols-1' : getGridClass(gridLayout)}"
-        class:fill-picture={fit === 'cover'}
+        class="monitor-grid grid min-h-0 flex-1 gap-1 sm:gap-2 {expandedCameraId ? 'grid-cols-1' : getGridClass(currentLayout)}"
+        class:fill-picture={currentFit === 'cover'}
         onexpand={(e: CustomEvent) => expandToHls(e.detail.cameraId)}
         onshrink={(e: CustomEvent) => shrinkToGrid()}
         onstatechange={onDashboardPlayerStateChange}
       >
-        {#each visibleSlots as cameraId, slotIndex (`${slotIndex}:${cameraId ?? ''}`)}
+        {#each visibleSlots as cameraId, slotIndex (playingKeys[slotIndex])}
+          {@const previewStyle = configOpen ? cellPosition(previewKeys.indexOf(playingKeys[slotIndex])) : undefined}
           {@const camera = cameraId ? cameraById.get(cameraId) : null}
           {@const stream = cameraId && !camera ? streamById.get(cameraId) : undefined}
           {#if camera}
@@ -1155,6 +1177,7 @@
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="relative bg-black rounded-lg overflow-hidden group camera-grid-cell {getCellClass(cameraId, slotIndex)}"
+              inert={configOpen} style={previewStyle}
               class:cell-expanded={expandedCameraId === camera.id}
               class:cell-alarm={!!alarmFlash[camera.id]}
               role="button"
@@ -1395,6 +1418,7 @@
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="relative bg-black rounded-lg overflow-hidden group camera-grid-cell {getCellClass(cameraId, slotIndex)}"
+              inert={configOpen} style={previewStyle}
               class:cell-expanded={expandedCameraId === stream.stream_id}
               role="button"
               tabindex="0"
@@ -1484,7 +1508,7 @@
                 </div>
               </div>
             </div>
-          {:else if !expandedCameraId}
+          {:else if !expandedCameraId && !configOpen}
             <!-- Empty slot placeholder -->
             <!-- svelte-ignore a11y_click_events_have_key_events -->
             <button
@@ -1498,6 +1522,58 @@
             </button>
           {/if}
         {/each}
+        {#if configOpen}
+          {#each pendingVisibleSlots as id, index}
+            {@const source = id ? editorById.get(id) : undefined}
+            {@const title = source?.name ?? id ?? t('dashboard.emptySlot')}
+            {@const live = source && playingKeys.includes(previewKeys[index])}
+            {@const slot = t('dashboard.slot', { index: index + 1 })}
+            <div class="edit-tile" class:empty={!id} class:selected={editingSlotIndex === index}
+              class:drop-target={dropIndex === index} style={cellPosition(index)}>
+              <button
+                class="tile-target" class:pending={!!id && !live}
+                aria-label={slot + ' · ' + title} aria-pressed={editingSlotIndex === index}
+                onclick={() => editingSlotIndex = index}
+                draggable={!!id}
+                ondragstart={(event) => startDrag(event, { from: index })}
+                ondragend={endDrag}
+                ondragover={(event) => {
+                  if (!drag) return;
+                  event.preventDefault();
+                  dropIndex = index;
+                }}
+                ondragleave={() => dropIndex = -1}
+                ondrop={(event) => drop(event, index)}
+              >
+                <span class="tile-number">
+                  {#if source}<span class="tile-status" class:online={source.online}></span>{/if}
+                  {String(index + 1).padStart(2, '0')}
+                </span>
+                {#if !id}
+                  <span class="add-icon"><Plus size={18} /></span>
+                  <span class="tile-hint">{editingSlotIndex === index ? t('dashboard.chooseSource') : t('dashboard.addView')}</span>
+                {:else}
+                  {#if !live}<Video size={20} />{/if}
+                  <span class="tile-caption truncate">{title}</span>
+                {/if}
+              </button>
+              {#if id}
+                <button class="tile-remove" aria-label={t('dashboard.clearSlot') + ' · ' + slot}
+                  title={t('dashboard.clearSlot')} onclick={() => assign(index, null)}><X size={15} /></button>
+              {/if}
+            </div>
+          {/each}
+        {/if}
+      </div>
+      {#if configOpen}
+        <p class="wall-hint text-xs th-text-secondary">{t('dashboard.editHint')}</p>
+        <WallSourcePanel
+          sources={editorSources} slots={pendingVisibleSlots} selected={editingSlotIndex}
+          bind:autoAdvance
+          onassign={(id) => assign(editingSlotIndex, id)}
+          onfill={fillEmpty} ondrag={(event, id) => startDrag(event, { source: id })} onend={endDrag}
+        />
+      {/if}
       </div>
     {/if}
   </section>
@@ -1557,9 +1633,110 @@
     color: white;
   }
 
-  .slot-config-active {
-    border-color: var(--color-primary);
-    box-shadow: 0 0 0 1px var(--color-primary);
+  .wall-workspace {
+    display: grid;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  }
+  .wall-workspace.editing {
+    grid-template: minmax(0, 1fr) auto / minmax(0, 1fr) clamp(270px, 23vw, 340px);
+    gap: 10px 16px;
+  }
+  .editing .camera-grid-cell { isolation: isolate; container-type: size; }
+  /* Inert players keep their video, but edit tiles own the corner controls and title. */
+  .editing .camera-grid-cell :global(.absolute.top-2),
+  .editing .camera-grid-cell :global(.absolute.bottom-0) { display: none; }
+  .tile-caption {
+    position: absolute;
+    inset: auto 0 0;
+    text-align: left;
+    padding: 18px 10px 8px;
+    background: linear-gradient(transparent, rgb(0 0 0 / .8));
+    font-weight: 500;
+  }
+  .tile-status {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--color-warning);
+    margin-right: 3px;
+    vertical-align: middle;
+  }
+  .tile-status.online { background: var(--color-success); }
+  .wall-hint { grid-area: 2 / 1; }
+  .edit-tile {
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+    z-index: 1;
+    overflow: hidden;
+    border-radius: .5rem;
+    container-type: size;
+  }
+  .tile-target {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: white;
+    border: 2px solid transparent;
+    border-radius: inherit;
+    cursor: grab;
+    user-select: none;
+  }
+  .tile-target :global(*) { pointer-events: none; }
+  .tile-target.pending { background: var(--bg-elevated, #111); color: var(--text-secondary); }
+  .pending .tile-caption { color: white; background: linear-gradient(transparent, rgb(0 0 0 / .85)); }
+  .empty .tile-target {
+    cursor: pointer;
+    color: var(--text-secondary);
+    background: var(--bg-secondary);
+    border: 1px dashed var(--border-hover);
+  }
+  .empty.selected .tile-target {
+    background: color-mix(in srgb, var(--color-primary) 10%, var(--bg-primary));
+    color: var(--color-primary);
+  }
+  .tile-target:hover, .selected .tile-target, .drop-target .tile-target, .tile-target:focus-visible {
+    border: 2px solid var(--color-primary);
+  }
+  .drop-target .tile-target { box-shadow: inset 0 0 0 100vmax #8b5cf638; }
+  .tile-number, .tile-remove {
+    position: absolute;
+    top: 7px;
+    background: #101827cc;
+    color: white;
+    border-radius: 6px;
+  }
+  .tile-number { left: 7px; padding: 3px 7px; font-size: 11px; font-weight: 600; }
+  .tile-remove { right: 7px; padding: 5px; cursor: pointer; }
+  .tile-remove:hover { background: var(--color-danger); }
+  .empty:not(.selected) .tile-number { color: var(--text-secondary); background: transparent; }
+  .add-icon { padding: 7px; border-radius: 50%; background: var(--bg-tertiary); }
+  .selected .tile-number, .selected .add-icon { background: var(--color-primary); color: white; }
+  @container (max-height: 95px) or (max-width: 125px) {
+    .tile-caption { padding: 8px 5px 4px; font-size: 10px; }
+    .editing .camera-grid-cell :global(.absolute.inset-0.flex) { display: none; }
+    .tile-hint, .pending :global(svg) { display: none; }
+    .tile-number, .tile-remove { top: 2px; font-size: 10px; padding: 2px; }
+    .tile-number { left: 2px; }
+    .tile-remove { right: 2px; }
+    .add-icon { padding: 2px; }
+    .tile-target.pending { font-size: 10px; }
+  }
+  @media (max-width: 1100px) {
+    .wall-toolbar { flex-wrap: wrap; }
+  }
+  @media (max-width: 760px) {
+    .wall-toolbar h1, .wall-hint { display: none; }
+    .wall-workspace.editing {
+      grid-template: minmax(140px, 1fr) minmax(240px, 43%) / minmax(0, 1fr);
+      overflow-y: auto;
+    }
   }
 
   .empty-slot {

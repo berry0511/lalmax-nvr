@@ -126,3 +126,88 @@ it('keeps hidden assignments in account preferences and restores them after relo
     request.mockImplementation(original);
   }
 });
+
+async function openEditor() {
+  vi.mocked(apiRequest).mockClear();
+  vi.mocked(getStreamingSettings).mockResolvedValue({ default_protocol: 'webrtc' } as Awaited<ReturnType<typeof getStreamingSettings>>);
+  vi.mocked(listStreams).mockResolvedValue({
+    streams: ['stream101', 'stream102', 'stream103', 'stream104'].map((stream_id, index) => ({
+      stream_id, source_type: index < 2 ? 'rtmp' : 'rtsp', engine: 'lalmax', managed: false, active: index !== 2,
+    })),
+    total: 4, limit: 100, offset: 0,
+  });
+  const view = render(Dashboard);
+  const first = await view.findByRole('button', { name: 'stream101' });
+  await waitFor(() => expect(first.querySelector('video')).not.toBeNull());
+  const player = first.querySelector('video');
+  const button = (name: string | RegExp) => view.getByRole('button', { name });
+  const tile = (index: number) => view.container.querySelectorAll<HTMLButtonElement>('.tile-target')[index];
+  const source = (id: string) => within(view.getByRole('complementary')).getByText(id).closest('button')!;
+  const writes = () => vi.mocked(apiRequest).mock.calls.filter(([path, init]) =>
+    path === '/users/me/preferences/dashboard' && init?.method === 'PUT');
+  await fireEvent.click(button(/^(编辑布局|Edit layout)$/));
+  return { view, first, player, button, tile, source, writes };
+}
+
+it('previews changes without mounting draft streams or saving on Escape', async () => {
+  const { view, player, button, tile, source, writes } = await openEditor();
+  await fireEvent.click(button('6'));
+  expect(view.container.querySelectorAll('.tile-target')).toHaveLength(6);
+  await fireEvent.click(button(/^(填满画面|Fill frame)$/));
+  await fireEvent.click(source('stream102'));
+  expect(tile(0).getAttribute('aria-label')).toContain('stream102');
+  expect(tile(1).getAttribute('aria-pressed')).toBe('true');
+  expect(view.container.querySelectorAll('video')).toHaveLength(1);
+  await fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+  expect(tile(0).getAttribute('aria-label')).toContain('stream101');
+  await fireEvent.keyDown(window, { key: 'Escape' });
+  expect(view.container.querySelector('.monitor-grid.fill-picture')).toBeNull();
+  expect(view.container.querySelector('.monitor-grid')!.children).toHaveLength(1);
+  expect(view.container.querySelector('video')).toBe(player);
+  expect(writes()).toHaveLength(0);
+});
+
+it('filters by protocol, fills only unused online sources, and retains hidden cells on apply', async () => {
+  const { view, button, tile, writes } = await openEditor();
+  await fireEvent.click(button('4'));
+  const search = view.getByRole('searchbox');
+  await fireEvent.input(search, { target: { value: 'RTSP' } });
+  expect(view.container.querySelectorAll('.source-row')).toHaveLength(2);
+  await fireEvent.click(button(/^(填入空格|Fill empty)/));
+  expect(tile(0).getAttribute('aria-label')).toContain('stream101');
+  expect(tile(1).getAttribute('aria-label')).toContain('stream104');
+  expect(tile(2).getAttribute('aria-pressed')).toBe('true');
+  await fireEvent.input(search, { target: { value: '' } });
+  await fireEvent.click(button(/^(填入空格|Fill empty)/));
+  expect(tile(2).getAttribute('aria-label')).toContain('stream102');
+  expect(button(/^(填入空格|Fill empty)/).hasAttribute('disabled')).toBe(true);
+  await fireEvent.click(button(/^(填满画面|Fill frame)$/));
+  await fireEvent.click(button('1'));
+  expect(writes()).toHaveLength(0);
+  await fireEvent.click(button(/^(应用布局|Apply layout)$/));
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(JSON.parse(String(writes()[0][1]?.body))).toEqual({
+    layout: 1, slots: ['stream101', 'stream104', 'stream102', null], fit: 'cover',
+  });
+});
+
+it('drags, swaps, clears, undoes and reuses sources without remounting the original video', async () => {
+  const { view, player, button, tile, source } = await openEditor();
+  await fireEvent.click(button('4'));
+  await fireEvent.dragStart(source('stream102'));
+  await fireEvent.drop(tile(1));
+  await fireEvent.dragStart(tile(0));
+  await fireEvent.drop(tile(1));
+  expect(tile(0).getAttribute('aria-label')).toContain('stream102');
+  expect(tile(1).getAttribute('aria-label')).toContain('stream101');
+  await fireEvent.click(view.container.querySelector('.tile-remove')!);
+  expect(tile(0).getAttribute('aria-label')).not.toContain('stream102');
+  await fireEvent.click(button(/^(撤销|Undo)$/));
+  await fireEvent.click(tile(2));
+  await fireEvent.click(source('stream101'));
+  expect(view.container.querySelectorAll('video')).toHaveLength(1);
+  await fireEvent.click(button(/^(应用布局|Apply layout)$/));
+  await waitFor(() => expect(view.queryByRole('complementary')).toBeNull());
+  expect(view.getAllByRole('button', { name: 'stream101' })).toHaveLength(2);
+  expect(view.container.querySelector('.monitor-grid')!.children[1].querySelector('video')).toBe(player);
+});
