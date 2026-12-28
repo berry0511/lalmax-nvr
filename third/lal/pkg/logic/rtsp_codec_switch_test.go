@@ -20,10 +20,21 @@ func TestRTSPCodecSwitchRetiresOnlyStaleDescriptions(t *testing.T) {
 	}{
 		{"H264_to_H265", base.AvPacketPtAvc, base.AvPacketPtHevc},
 		{"H265_to_H264", base.AvPacketPtHevc, base.AvPacketPtAvc},
+		{"H265_new_SPS", base.AvPacketPtHevc, base.AvPacketPtHevc},
+		{"H264_new_SPS", base.AvPacketPtAvc, base.AvPacketPtAvc},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			oldSDP := codecSwitchSDP(t, tc.from)
 			newSDP := codecSwitchSDP(t, tc.to)
+			if tc.from == tc.to {
+				var err error
+				newSDP, err = sdp.Pack(sdp.VideoInfo{
+					VideoPt: tc.to, Vps: oldSDP.Vps, Sps: append(bytes.Clone(oldSDP.Sps), 0x80), Pps: oldSDP.Pps,
+				}, sdp.AudioInfo{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			group := NewGroup("live", "codec-switch", &Config{}, GroupOption{}, deadlockTestGroupObserver{})
 			group.OnSdp(oldSDP)
 			playing, playingConn := codecSwitchRTSPClient(t)

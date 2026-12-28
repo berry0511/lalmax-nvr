@@ -9,6 +9,7 @@
 package remux
 
 import (
+	"bytes"
 	"encoding/hex"
 	"math/rand"
 	"time"
@@ -153,7 +154,7 @@ func (r *Rtmp2RtspRemuxer) FeedRtmpMsg(msg base.RtmpMsg) {
 	// 正常阶段
 
 	if msg.IsVideoKeySeqHeader() {
-		r.switchVideoCodec(msg)
+		r.updateVideoConfig(msg)
 		return
 	}
 	if msg.IsAacSeqHeader() {
@@ -175,20 +176,22 @@ func parseRtspVideoHeader(msg base.RtmpMsg) (pt base.AvPacketPt, vps, sps, pps [
 	return base.AvPacketPtHevc, vps, sps, pps, err
 }
 
-func (r *Rtmp2RtspRemuxer) switchVideoCodec(msg base.RtmpMsg) {
-	if (msg.IsAvcKeySeqHeader() && r.videoPt == base.AvPacketPtAvc) ||
-		(msg.IsHevcKeySeqHeader() && r.videoPt == base.AvPacketPtHevc) {
-		return // Preserve existing same-codec behavior.
-	}
+func (r *Rtmp2RtspRemuxer) updateVideoConfig(msg base.RtmpMsg) {
 	pt, vps, sps, pps, err := parseRtspVideoHeader(msg)
 	if err != nil {
-		Log.Warnf("invalid RTSP codec change header: %v", err)
+		Log.Warnf("invalid RTSP video configuration: %v", err)
+		return
+	}
+
+	// Cameras may change resolution without changing codec or publisher.
+	// Compare parsed parameter sets, not the RTMP wrapper (legacy/enhanced).
+	if pt == r.videoPt && bytes.Equal(vps, r.vps) && bytes.Equal(sps, r.sps) && bytes.Equal(pps, r.pps) {
 		return
 	}
 
 	ctx, err := r.packSdp(pt, vps, sps, pps)
 	if err != nil || ctx.GetVideoPayloadTypeBase() != pt {
-		Log.Warnf("invalid SDP for RTSP codec change: %v", err)
+		Log.Warnf("invalid SDP for RTSP video configuration: %v", err)
 		return
 	}
 

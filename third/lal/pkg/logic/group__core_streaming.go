@@ -9,6 +9,7 @@
 package logic
 
 import (
+	"bytes"
 	"net"
 
 	"github.com/q191201771/lal/pkg/rtmp"
@@ -609,7 +610,10 @@ func (group *Group) publishRtspSdp(ctx sdp.LogicContext) {
 			session.FeedSdp(ctx)
 			continue
 		}
-		if offered.GetVideoPayloadTypeBase() != ctx.GetVideoPayloadTypeBase() {
+		// A client that received the previous parameter sets must DESCRIBE
+		// again, even if the RTP payload type did not change.
+		if offered.GetVideoPayloadTypeBase() != ctx.GetVideoPayloadTypeBase() ||
+			!bytes.Equal(offered.Vps, ctx.Vps) || !bytes.Equal(offered.Sps, ctx.Sps) || !bytes.Equal(offered.Pps, ctx.Pps) {
 			delete(group.rtspSubSessionSet, session)
 			session.Disconnect()
 		}
