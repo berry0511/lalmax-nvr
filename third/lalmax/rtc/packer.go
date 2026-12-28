@@ -293,7 +293,9 @@ func (enc *HevcRtpEncoder) Encode(msg base.RtmpMsg) ([]*rtp.Packet, error) {
 			return
 		}
 
-		if hevc.IsIrapNalu(t) {
+		// An IRAP picture can span multiple slices. Inserting parameter
+		// sets before a continuation slice breaks the picture for decoders.
+		if hevc.IsIrapNalu(t) && len(nal) >= 3 && nal[2]&0x80 != 0 {
 			out = append(out, avc.NaluStartCode3...)
 			out = append(out, enc.vps...)
 			out = append(out, avc.NaluStartCode3...)

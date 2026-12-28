@@ -57,6 +57,19 @@ func testGB28181VideoConnPreservesNALsAndBoundary(t *testing.T, cid mpegps.PsStr
 			t.Fatal(err)
 		}
 	}
+	if cid == mpegps.PsStreamH265 {
+		if len(pub.packets) != 2 {
+			t.Fatalf("published %d packets, want 2 HEVC pictures", len(pub.packets))
+		}
+		for i, want := range [][]byte{frame, first} {
+			pkt := pub.packets[i]
+			if pkt.PayloadType != payloadType || !bytes.Equal(pkt.Payload, want) ||
+				pkt.Timestamp != int64(i*40) || pkt.Pts != pkt.Timestamp || pkt.VideoAccessUnitContinues {
+				t.Fatalf("HEVC picture %d: %+v, want %x", i, pkt, want)
+			}
+		}
+		return
+	}
 	if len(pub.packets) != 3 {
 		t.Fatalf("published %d packets, want 3", len(pub.packets))
 	}

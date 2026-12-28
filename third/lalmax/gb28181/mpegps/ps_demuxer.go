@@ -50,6 +50,10 @@ type PsDemuxer struct {
 	// OnVideoNalu receives the existing per-NAL output instead of OnFrame
 	// when installed, with a hint for the WebRTC RTP marker.
 	OnVideoNalu func(nal []byte, cid PsStreamType, pts, dts uint64, continues bool)
+	// GroupHEVCSlices delivers one Annex B picture to OnVideoNalu instead
+	// of treating each HEVC slice as a separate frame. Parameter sets
+	// and non-VCL NALs retain their original callbacks.
+	GroupHEVCSlices bool
 	//解ps包过程中，解码回调psm，system header，pes包等
 	//decodeResult 解码ps包时的产生的错误
 	//这个回调主要用于debug，查看是否ps包存在问题
@@ -294,8 +298,26 @@ func (psDemuxer *PsDemuxer) demuxH26x(stream *psStream, pes *PesPacket) error {
 	return nil
 }
 
-// Emit the buffered PTS group without changing the per-NAL output used by
-// the remuxer. Only the optional callback receives the RTP boundary hint.
+// hevcPictureEnd extends a first slice over its contiguous continuation
+// slices without copying Annex B data. Match the NAL type, layer and temporal
+// ID. A new first_slice_segment_in_pic_flag ends the picture even at equal PTS.
+func hevcPictureEnd(buf, first []byte, end int, sc StartCodeType) (int, StartCodeType) {
+	for end < len(buf) {
+		next := end + int(sc)
+		tail := buf[next:]
+		if len(tail) < 3 || tail[0] != first[0] || tail[1] != first[1] || tail[2]&0x80 != 0 {
+			break
+		}
+		end, sc = FindStartCode(buf, next)
+		if end < 0 {
+			end = len(buf)
+		}
+	}
+	return end, sc
+}
+
+// Emit only within this completed PTS group. No slice state survives a
+// discontinuity, codec switch or timestamp change.
 func (psDemuxer *PsDemuxer) emitVideoNALs(stream *psStream) {
 	// Some PS senders switch elementary video without writing another PSM.
 	// Decide on the assembled PTS group before parsing any NAL with the old
@@ -326,6 +348,20 @@ func (psDemuxer *PsDemuxer) emitVideoNALs(stream *psStream) {
 		end, sc2 := FindStartCode(stream.streamBuf, start+int(sc))
 		if end < 0 {
 			end = len(stream.streamBuf)
+		}
+		// Each IRAP slice has the same NAL type. Publishing them separately
+		// would restart the GOP cache and the recorder on every slice.
+		if psDemuxer.GroupHEVCSlices && psDemuxer.OnVideoNalu != nil && stream.cid == PsStreamH265 {
+			n := stream.streamBuf[start+int(sc):end]
+			if len(n) > 0 && hevc.ParseNaluType(n[0]) < 32 { // VCL
+				// Never start a picture on a truncated or orphaned slice.
+				if len(n) >= 3 && n[2]&0x80 != 0 {
+					end, sc2 = hevcPictureEnd(stream.streamBuf, n, end, sc2)
+					psDemuxer.OnVideoNalu(stream.streamBuf[start:end], stream.cid, stream.pts/90, stream.dts/90, false)
+				}
+				start, sc = end, sc2
+				continue
+			}
 		}
 		nal := stream.streamBuf[start:end]
 		isAUD := (stream.cid == PsStreamH264 && H264NaluType(nal) == avc.NaluTypeAud) ||

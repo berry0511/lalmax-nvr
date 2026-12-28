@@ -85,6 +85,7 @@ func NewConn(conn net.Conn, observer IGbObserver, lal logic.ILalServer) *Conn {
 		}
 	}
 	c.demuxer.OnFrame = c.OnFrame
+	c.demuxer.GroupHEVCSlices = true
 	c.demuxer.OnVideoNalu = c.onFrame
 
 	return c
