@@ -26,6 +26,8 @@ type GB28181API struct {
 	mediaEngine      media.Engine
 	hub              *WSHub
 	digestNonces     *coreauth.DigestNonceStore
+	playGate         sync.RWMutex // shutdown drains confirmed dialogs after in-flight INVITEs finish
+	draining         bool
 	cleanupWorkers   sync.WaitGroup
 	cleanupWorkersMu sync.Mutex
 	cleanupShutdown  bool

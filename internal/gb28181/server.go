@@ -733,6 +733,7 @@ func (s *Server) Stop() {
 		s.cancel()
 	}
 	if s.gb != nil {
+		s.gb.drainPlayDialogs(2 * time.Second)
 		s.gb.stopCleanupWorkers()
 	}
 	if s.hub != nil { s.hub.Stop() }

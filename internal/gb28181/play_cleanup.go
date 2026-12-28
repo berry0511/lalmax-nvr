@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/emiago/sipgo/sip"
@@ -360,4 +361,40 @@ func (g *GB28181API) handleLatePlayByeResponse(resp *sip.Response) bool {
 		return !matched
 	})
 	return matched
+}
+
+// drainPlayDialogs runs while both SIP transports and the media engine are
+// still available. All BYEs share one grace period, not one timeout per camera.
+func (g *GB28181API) drainPlayDialogs(grace time.Duration) {
+	g.playGate.Lock()
+	g.draining = true
+	g.playGate.Unlock()
+	if g.streams == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	var wg sync.WaitGroup
+	g.streams.streams.Range(func(k, v any) bool {
+		stream := v.(*Streams)
+		wg.Go(func() {
+			if stream.stopStage.Load() == stopPlaying {
+				_ = g.stopPlayWithWait(k.(string), stream, false)
+			}
+			stream.cleanupMu.Lock()
+			done := stream.stopDone
+			stream.cleanupMu.Unlock()
+			if done != nil {
+				select {
+				case <-done:
+				case <-ctx.Done():
+				}
+			}
+			if !stream.dialogClosed.Load() || !stream.mediaStopped.Load() {
+				stream.cleanupLog().Warn("shutdown: GB28181 cleanup unconfirmed", "dialog_closed", stream.dialogClosed.Load(), "media_stopped", stream.mediaStopped.Load())
+			}
+		})
+		return true
+	})
+	wg.Wait()
 }

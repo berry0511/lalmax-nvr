@@ -107,3 +107,32 @@ func (m *streamsManager) IsStreamPlaying(streamID string) bool {
 	})
 	return found
 }
+
+// A new process must not offer the same SSRC on a recycled receive port:
+// a camera can keep sending the previous dialog's RTP even after a crash.
+func (g *GB28181API) nextPlaySSRC() (string, error) {
+	domain := g.cfg.GetDomain()
+	allocator, ok := g.store.db.(interface {
+		NextGB28181SSRC(context.Context) (int, error)
+	})
+	if !ok {
+		// In-memory stores retain the process-local sequence.
+		return g.streams.getSSRC(domain), nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for i := 0; i < 9999; i++ {
+		n, err := allocator.NextGB28181SSRC(ctx)
+		if err != nil {
+			return "", fmt.Errorf("reserve GB28181 SSRC: %w", err)
+		}
+		id := fmt.Sprintf("0%s%04d", domain[3:8], n)
+		// On wrap, don't reuse a suffix still owned by a long-running dialog.
+		used := false
+		g.streams.streams.Range(func(_, v any) bool { used = v.(*Streams).SSRC == id; return !used })
+		if !used {
+			return id, nil
+		}
+	}
+	return "", fmt.Errorf("GB28181 SSRC space exhausted")
+}

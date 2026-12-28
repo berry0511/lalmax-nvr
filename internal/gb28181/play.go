@@ -217,6 +217,12 @@ func (g *GB28181API) play(in *PlayInput, reuseExisting bool, prepare *PreparePla
 
 // The caller holds the device's playMutex.
 func (g *GB28181API) playLocked(ch *Channel, in *PlayInput, reuseExisting bool, prepare *PreparePlayCamera, explicit bool) (string, error) {
+	g.playGate.RLock()
+	defer g.playGate.RUnlock()
+	if g.draining {
+		return "", context.Canceled
+	}
+
 	log := slog.With("device_id", in.DeviceID, "channel_id", in.ChannelID)
 	if !ch.device.messagingSnapshot().online {
 		return "", ErrDeviceOffline
@@ -320,7 +326,10 @@ func (g *GB28181API) playLocked(ch *Channel, in *PlayInput, reuseExisting bool, 
 		protocol = "tcp"
 	}
 
-	ssrc := g.streams.getSSRC(g.cfg.GetDomain())
+	ssrc, err := g.nextPlaySSRC()
+	if err != nil {
+		return "", err
+	}
 	rtpReq := media.StartRTPReceiveRequest{
 		SSRC:     ssrc,
 		StreamID: in.InternalID,
@@ -402,6 +411,12 @@ func (g *GB28181API) Playback(in *PlaybackInput) (string, error) {
 	ch.device.playMutex.Lock()
 	defer ch.device.playMutex.Unlock()
 
+	g.playGate.RLock()
+	defer g.playGate.RUnlock()
+	if g.draining {
+		return "", context.Canceled
+	}
+
 	if !ch.device.IsOnline {
 		return "", ErrDeviceOffline
 	}
@@ -424,7 +439,10 @@ func (g *GB28181API) Playback(in *PlaybackInput) (string, error) {
 		protocol = "tcp"
 	}
 
-	ssrc := g.streams.getSSRC(g.cfg.GetDomain())
+	ssrc, err := g.nextPlaySSRC()
+	if err != nil {
+		return "", err
+	}
 	playbackReq := media.StartRTPReceiveRequest{
 		SSRC:     ssrc,
 		StreamID: in.InternalID,
