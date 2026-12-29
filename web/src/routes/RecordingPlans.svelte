@@ -10,7 +10,7 @@
   } from '$lib/api';
   import type { RecordingPlan, RecordingMode, RecordingScheduleRange, StreamInfo, Camera } from '$lib/api';
   import { t } from '$lib/i18n';
-  import { loadGBChannelNames, cameraDisplayName, gbDisplayName, type ChannelNames } from '$lib/gb-channel-names';
+  import { loadGBChannelNames, gbDisplayName, type ChannelNames } from '$lib/gb-channel-names';
   import { showToast } from '$lib/toast';
   import RecordingScheduleEditor from '$lib/components/RecordingScheduleEditor.svelte';
   import { Plus, Trash2, CalendarClock, Radio, Pause, Play, Pencil, X } from 'lucide-svelte';
@@ -31,7 +31,9 @@
   let creating = $state(false);
 
   let formStreamID = $state('');
-  let formName = $state('');
+  // null follows the selected stream, including names loaded after the form opens.
+  let nameOverride = $state<string | null>(null);
+  let formName = $derived(nameOverride ?? streamName(formStreamID.trim()));
   let formMode = $state<RecordingMode>('continuous');
   let formEnabled = $state(true);
   let formWindows = $state<RecordingScheduleRange[]>([]);
@@ -39,12 +41,18 @@
   let plannedStreams = $derived(new Set(plans.map((p) => p.stream_id)));
   let unboundStreams = $derived(streams.filter((s) => !plannedStreams.has(s.stream_id)));
 
+  function streamName(streamID: string): string {
+    if (!streamID) return '';
+    const stream = streams.find(s => s.stream_id === streamID);
+    const cam = cameras.find(c => (c.stream_id || c.id) === streamID || c.id === stream?.camera_id);
+    const name = gbDisplayName(gbNames, [streamID, stream?.camera_id, cam?.id],
+      cam?.name || stream?.camera_name || stream?.name || '').trim();
+    return name === streamID ? '' : name;
+  }
+
   function streamLabel(streamID: string): string {
-    const cam = cameras.find((c) => (c.stream_id || c.id) === streamID);
-    if (cam) return `${cameraDisplayName(gbNames, cam)} (${streamID})`;
-    const stream = streams.find((s) => s.stream_id === streamID);
-    if (stream) return `${gbDisplayName(gbNames, [stream.stream_id, stream.camera_id], stream.camera_name || stream.name || streamID)} (${streamID})`;
-    return streamID;
+    const name = streamName(streamID);
+    return name ? `${name} (${streamID})` : streamID;
   }
 
   async function load() {
@@ -73,7 +81,7 @@
     creating = true;
     editing = null;
     formStreamID = streamID;
-    formName = '';
+    nameOverride = null;
     formMode = 'continuous';
     formEnabled = true;
     formWindows = [];
@@ -83,7 +91,7 @@
     creating = false;
     editing = plan;
     formStreamID = plan.stream_id;
-    formName = plan.name;
+    nameOverride = plan.name;
     formMode = plan.mode;
     formEnabled = plan.enabled;
     formWindows = [...(plan.windows ?? [])];
@@ -214,6 +222,7 @@
                 class="input"
                 list="plan-stream-options"
                 bind:value={formStreamID}
+                oninput={() => { if (!nameOverride?.trim()) nameOverride = null; }}
               />
               <datalist id="plan-stream-options">
                 {#each unboundStreams as s}
@@ -225,7 +234,7 @@
           </div>
           <div>
             <label class="input-label" for="plan-name">{t('recordingPlans.name')}</label>
-            <input id="plan-name" class="input" bind:value={formName} />
+            <input id="plan-name" class="input" value={formName} oninput={e => nameOverride = e.currentTarget.value} />
           </div>
         </div>
 
