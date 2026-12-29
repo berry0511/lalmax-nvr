@@ -34,6 +34,7 @@ type GB28181API struct {
 	cleanupCtx       context.Context
 	cleanupCancel    context.CancelFunc
 	cleanupTiming    *playCleanupTiming
+	catalogRefresh   sync.Map // device ID -> *catalogRequest; one manual refresh per device
 	recoveryAttempts sync.Map // stream key -> last automatic restart attempt
 }
 

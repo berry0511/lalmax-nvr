@@ -816,6 +816,8 @@ func (h *Handler) Routes() http.Handler {
 		})
 		r.Route("/api/gb28181", func(r chi.Router) {
 			r.Get("/devices", h.handleGB28181ListDevices)
+			r.With(middleware.RequireOperatePermission()).Post("/devices/{deviceID}/catalog", h.handleGBRefreshCatalog)
+			r.With(middleware.RequireOperatePermission()).Post("/devices/{deviceID}/channels/{channelID}/adopt-name", h.handleGBAdoptName)
 			r.With(middleware.RequireOperatePermission()).Delete("/devices/{deviceID}", h.handleGB28181DeleteDevice)
 			r.With(middleware.RequireOperatePermission()).Post("/play", h.handleGB28181Play)
 			r.With(middleware.RequireOperatePermission()).Post("/stop", h.handleGB28181StopPlay)

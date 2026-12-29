@@ -40,6 +40,10 @@ type Device struct {
 	LastKeepaliveAt time.Time
 	LastRegisterAt  time.Time
 
+	// Protected by registerWithKeepaliveMutex, never persisted.
+	lastCatalogCheck time.Time
+	catalogPages     *catalogPages
+
 	keepaliveInterval uint16
 	keepaliveTimeout  uint16
 

@@ -2306,6 +2306,8 @@ func TestGB28181ControlRoutePermissions(t *testing.T) {
 		businessCode int // offline SIP server, empty DB and empty request body
 	}{
 		{"GET", "/devices", false, 200},
+		{"POST", "/devices/{deviceID}/catalog", true, 503},
+		{"POST", "/devices/{deviceID}/channels/{channelID}/adopt-name", true, 400},
 		{"DELETE", "/devices/{deviceID}", true, 503},
 		{"POST", "/play", true, 503},
 		{"POST", "/stop", true, 503},

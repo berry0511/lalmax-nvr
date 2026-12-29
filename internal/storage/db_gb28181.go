@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"time"
 )
@@ -579,21 +580,24 @@ func (d *DB) BatchUpsertChannels(ctx context.Context, deviceID string, channels 
 
 	// 1. 查询现有通道
 	existingRows, err := tx.QueryContext(ctx,
-		"SELECT channel_id FROM gb28181_channels WHERE device_id = ?;", deviceID)
+		"SELECT channel_id, COALESCE(name, '') FROM gb28181_channels WHERE device_id = ?;", deviceID)
 	if err != nil {
 		return err
 	}
 
-	existing := make(map[string]bool)
+	existing := make(map[string]string)
 	for existingRows.Next() {
-		var chID string
-		if err := existingRows.Scan(&chID); err != nil {
+		var chID, oldName string
+		if err := existingRows.Scan(&chID, &oldName); err != nil {
 			existingRows.Close()
 			return err
 		}
-		existing[chID] = true
+		existing[chID] = strings.TrimSpace(oldName)
 	}
 	existingRows.Close()
+	if err := existingRows.Err(); err != nil {
+		return err
+	}
 
 	// 2. 构建新通道集合
 	newSet := make(map[string]bool)
@@ -614,6 +618,21 @@ func (d *DB) BatchUpsertChannels(ctx context.Context, deviceID string, channels 
 
 	// 4. 批量插入/更新通道
 	for _, ch := range channels {
+		// Follow the previous catalog name or generated placeholder, never
+		// overwrite a distinct local alias. Scope by both IDs, not channel alone.
+		name := strings.TrimSpace(ch.Name)
+		old := existing[ch.ChannelID]
+		if ch.DeviceID != deviceID {
+			return errors.New("catalog device mismatch")
+		}
+		if name != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE cameras SET name = ?
+        WHERE id = ? AND protocol = 'gb28181' AND name <> ?
+        AND (name = ? OR name = ? OR name = '')`,
+				name, deviceID+":"+ch.ChannelID, name, old, "GB28181 "+ch.ChannelID); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO gb28181_channels (
 				device_id, channel_id, name, last_seen_at, status, missing_count,

@@ -198,6 +198,20 @@ func (d *DB) UpdateCameraProfileName(ctx context.Context, id, profileName string
 	return err
 }
 
+// AdoptGB28181ChannelName applies the exact change confirmed by the operator.
+// Refuse stale confirmations if either the alias or the device name changed.
+func (d *DB) AdoptGB28181ChannelName(ctx context.Context, deviceID, channelID, previous, name string) (bool, error) {
+	result, err := d.execContext(ctx, `UPDATE cameras SET name = ?
+   WHERE id = ? AND protocol = 'gb28181' AND name = ?
+   AND EXISTS (SELECT 1 FROM gb28181_channels WHERE device_id = ? AND channel_id = ? AND TRIM(name) = ?)`,
+		name, deviceID+":"+channelID, previous, deviceID, channelID, name)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
 // UpdateDefaultGB28181CameraName replaces the generated camera name
 // only when it still matches the original system default.
 func (d *DB) UpdateDefaultGB28181CameraName(

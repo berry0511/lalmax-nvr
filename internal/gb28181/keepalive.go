@@ -106,12 +106,29 @@ func (g *GB28181API) restoreRegisteredUDPRoute(deviceID, source, transport strin
 	}
 }
 
+// Called under the device lock. Bound retries even when a device never replies.
+func (d *Device) catalogDue(now time.Time) bool {
+	if !d.IsOnline || d.LastRegisterAt.IsZero() || d.Transport == "" {
+		return false
+	}
+	last := d.lastCatalogCheck
+	if d.LastRegisterAt.After(last) {
+		last = d.LastRegisterAt
+	}
+	if now.Sub(last) < 5*time.Minute {
+		return false
+	}
+	d.lastCatalogCheck = now
+	return true
+}
+
 func (g *GB28181API) handleKeepalive(deviceID, source, status string) {
 	// Never allow an unauthenticated keepalive to enroll a new device. Validate
 	// the registered source and persist the state transition while holding the
 	// same device lock used by deletion. If deletion wins, this returns not-found
 	// and cannot UPSERT the removed row back into the database.
 	isOnline := status == "OK" || status == "ON"
+	var refresh bool
 	wasOnline, dev, err := g.store.ChangeAndSaveExistingDevice(deviceID, func(d *Device) error {
 		if !d.LastRegisterAt.IsZero() && d.Address != "" {
 			oldHost, _, oldErr := net.SplitHostPort(d.Address)
@@ -122,6 +139,7 @@ func (g *GB28181API) handleKeepalive(deviceID, source, status string) {
 		}
 		d.LastKeepaliveAt = time.Now()
 		d.IsOnline = isOnline
+		refresh = d.catalogDue(d.LastKeepaliveAt)
 		// The historical route recovery above may update Address only when
 		// source IP matched the stored authenticated-registration address.
 		if d.Address == "" {
@@ -155,5 +173,9 @@ func (g *GB28181API) handleKeepalive(deviceID, source, status string) {
 		slog.Info("[SIP] Device has no channels, querying catalog", "device_id", deviceID)
 		go g.sendDeviceInfoQuery(deviceID)
 		go g.QueryCatalog(deviceID)
+	} else if refresh {
+		if _, busy := g.catalogRefresh.Load(deviceID); !busy {
+			go g.QueryCatalog(deviceID)
+		}
 	}
 }

@@ -56,6 +56,11 @@ func xmlUnmarshalRetry(data []byte, v interface{}) error {
 }
 
 func (g *GB28181API) sendMessage(targetID string, dev *Device, body []byte) error {
+	_, err := g.sendMessageContext(context.Background(), targetID, dev, body)
+	return err
+}
+
+func (g *GB28181API) sendMessageContext(ctx context.Context, targetID string, dev *Device, body []byte) (*sip.Response, error) {
 	uri := sip.Uri{
 		Scheme: "sip",
 		User:   targetID,
@@ -101,13 +106,13 @@ func (g *GB28181API) sendMessage(targetID string, dev *Device, body []byte) erro
 		"body_len", len(body),
 	)
 
-	_, err := g.client.Do(context.Background(), req)
+	res, err := g.client.Do(ctx, req)
 	if err != nil {
 		slog.Error("[SIP] MESSAGE send failed", "target", targetID, "error", err)
 	} else {
 		slog.Info("[SIP] MESSAGE sent success", "target", targetID)
 	}
-	return err
+	return res, err
 }
 
 func portInt(s string) int {

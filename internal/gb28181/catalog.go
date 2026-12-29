@@ -2,9 +2,10 @@ package gb28181
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
-	"sync"
+	"time"
 )
 
 type MessageDeviceListResponse struct {
@@ -82,9 +83,27 @@ func (g *GB28181API) applyCatalogResponse(deviceID string, body []byte, dev *Dev
 		slog.Error("catalog xml decode error", "device_id", deviceID, "gb_version", decoder.Version(), "error", err)
 		return
 	}
-	if sumNum <= 0 {
+	if sumNum <= 0 || len(dbChannels) == 0 {
 		return
 	}
+	var header struct {
+		SN int `xml:"SN"`
+	}
+	value, waiting := g.catalogRefresh.Load(deviceID)
+	if waiting || len(dbChannels) < sumNum {
+		if xmlUnmarshal(body, &header) != nil {
+			return
+		}
+	}
+	// A single XML page is not the full catalog. Collect pages for both
+	// manual and automatic queries before replacing the known channels.
+	if len(dbChannels) < sumNum {
+		dbChannels = dev.collectCatalogPage(header.SN, sumNum, dbChannels)
+		if dbChannels == nil {
+			return
+		}
+	}
+	dev.catalogPages = nil
 
 	// Ensure device row exists before saving channels
 	if err := g.store.SaveDevice(deviceID, dev); err != nil {
@@ -96,19 +115,24 @@ func (g *GB28181API) applyCatalogResponse(deviceID string, body []byte, dev *Dev
 		newChannelMap[ch.ChannelID] = true
 	}
 
-	// 内存全量替换
-	dev.Channels = sync.Map{}
-	for i := range dbChannels {
-		dev.Channels.Store(dbChannels[i].ChannelID, &dbChannels[i])
-	}
-
 	// 获取现有通道用于失踪计数
 	existingChannels := g.getExistingChannelIDs(deviceID)
 
 	// Persist channels to database
 	if err := g.store.SaveChannels(deviceID, dbChannels); err != nil {
 		slog.Error("failed to save channels to DB", "device_id", deviceID, "error", err)
+		return
 	}
+	// Do not replace a sync.Map that is also being read by live sessions.
+	for i := range dbChannels {
+		dev.Channels.Store(dbChannels[i].ChannelID, &dbChannels[i])
+	}
+	dev.Channels.Range(func(key, _ any) bool {
+		if !newChannelMap[key.(string)] {
+			dev.Channels.Delete(key)
+		}
+		return true
+	})
 
 	// 更新失踪计数
 	for _, chID := range existingChannels {
@@ -131,6 +155,14 @@ func (g *GB28181API) applyCatalogResponse(deviceID string, body []byte, dev *Dev
 	}
 	if err := g.store.SaveDevice(deviceID, dev); err != nil {
 		slog.Error("failed to save device version after catalog", "device_id", deviceID, "gb_version", dev.GBVersion, "error", err)
+	}
+
+	dev.lastCatalogCheck = time.Now()
+	if pending, ok := value.(*catalogRequest); ok && pending.sn == header.SN {
+		select {
+		case pending.done <- len(dbChannels):
+		default:
+		}
 	}
 
 	// 广播通道更新事件
@@ -295,11 +327,82 @@ func (g *GB28181API) QueryCatalog(deviceID string) error {
 	return g.sendMessage(deviceID, &Device{Address: snap.address, Transport: snap.transport}, xmlBody)
 }
 
+var ErrCatalogBusy = errors.New("catalog refresh already in progress")
+
+type catalogPages struct {
+	sn, total int
+	started   time.Time
+	channels  map[string]Channel
+}
+
+// The per-device lock serializes packets. Keep at most one incomplete batch.
+func (d *Device) collectCatalogPage(sn, total int, page []Channel) []Channel {
+	p := d.catalogPages
+	if p == nil || p.sn != sn || p.total != total || time.Since(p.started) > 30*time.Second {
+		p = &catalogPages{sn: sn, total: total, started: time.Now(), channels: make(map[string]Channel)}
+		d.catalogPages = p
+	}
+	for _, ch := range page {
+		p.channels[ch.ChannelID] = ch
+	}
+	if len(p.channels) < total {
+		return nil
+	}
+	result := make([]Channel, 0, len(p.channels))
+	for _, ch := range p.channels {
+		result = append(result, ch)
+	}
+	return result
+}
+
+type catalogRequest struct {
+	sn   int
+	done chan int
+}
+
+// RefreshCatalog waits for the matching XML response to be committed. The
+// MESSAGE transaction's 200 alone only acknowledges receipt of the query.
+func (s *Server) RefreshCatalog(ctx context.Context, deviceID string) (int, error) {
+	g := s.gb
+	dev, ok := g.store.Load(deviceID)
+	if !ok {
+		return 0, ErrDeviceNotExist
+	}
+	snap := dev.messagingSnapshot()
+	if !snap.online {
+		return 0, ErrDeviceOffline
+	}
+	req := &catalogRequest{sn: randInt(100000, 999999), done: make(chan int, 1)}
+	if _, busy := g.catalogRefresh.LoadOrStore(deviceID, req); busy {
+		return 0, ErrCatalogBusy
+	}
+	defer g.catalogRefresh.Delete(deviceID)
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	res, err := g.sendMessageContext(ctx, deviceID, &Device{Address: snap.address, Transport: snap.transport}, catalogXMLWithSN(deviceID, req.sn))
+	if err != nil {
+		return 0, err
+	}
+	if res == nil || !res.IsSuccess() {
+		return 0, errors.New("catalog query rejected")
+	}
+	select {
+	case count := <-req.done:
+		return count, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
 func catalogXML(deviceID string) []byte {
+	return catalogXMLWithSN(deviceID, randInt(100000, 999999))
+}
+
+func catalogXMLWithSN(deviceID string, sn int) []byte {
 	return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="GB2312"?>
 <Query>
 <CmdType>Catalog</CmdType>
 <SN>%d</SN>
 <DeviceID>%s</DeviceID>
-</Query>`, randInt(100000, 999999), deviceID))
+</Query>`, sn, deviceID))
 }

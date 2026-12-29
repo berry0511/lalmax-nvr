@@ -168,6 +168,17 @@ export async function listGB28181Devices(signal?: AbortSignal): Promise<GB28181D
   return apiRequest<GB28181DevicesResponse>('/gb28181/devices', { signal });
 }
 
+export async function refreshGB28181Catalog(deviceId: string): Promise<{device_id: string; channels: number}> {
+  return apiRequest(`/gb28181/devices/${encodeURIComponent(deviceId)}/catalog`, { method: 'POST' });
+}
+
+export async function adoptGB28181Name(deviceId: string, channelId: string, previous: string, name: string): Promise<{status: string}> {
+  return apiRequest(`/gb28181/devices/${encodeURIComponent(deviceId)}/channels/${encodeURIComponent(channelId)}/adopt-name`, {
+    method: 'POST',
+    body: JSON.stringify({ previous, name }),
+  });
+}
+
 export async function playGB28181Stream(req: GB28181PlayRequest, signal?: AbortSignal): Promise<GB28181PlayResponse> {
   return apiRequest<GB28181PlayResponse>('/gb28181/play', {
     method: 'POST',

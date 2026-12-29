@@ -2,6 +2,7 @@
   import { gb28181CleanupLabel, gb28181ControlError, gb28181StopFeedback } from '$lib/api/gb28181';
   import { onMount } from 'svelte';
   import { 
+    refreshGB28181Catalog, adoptGB28181Name,
     listGB28181Devices, playGB28181Stream, stopGB28181Stream, deleteGB28181Device,
     listStreams, listCameras, deleteCamera, permanentlyDeleteCamera,
     startCamera, stopCamera, updateCamera, pauseRecording, resumeRecording,
@@ -424,6 +425,38 @@
     const streamId = device.channels.find(ch => ch.channel_id === channelId)?.stream_id;
     return (streamId ? gb28181Cameras.get(streamId) : undefined)
       ?? gb28181Cameras.get(`${device.device_id}:${channelId}`);
+  }
+
+  let syncingDevice = $state<string | null>(null);
+
+  async function refreshCatalog(deviceId: string) {
+    if (syncingDevice) return;
+    syncingDevice = deviceId;
+    try {
+      const { channels } = await refreshGB28181Catalog(deviceId);
+      showToast(t('devices.catalogUpdated', { count: channels }), 'success');
+    } catch (e) {
+      showToast(e instanceof ApiRequestError && e.status === 504
+        ? t('devices.catalogTimeout') : t('devices.catalogFailed'), 'error');
+    } finally {
+      await loadGB28181Devices(true);
+      syncingDevice = null;
+    }
+  }
+
+  async function adoptName(deviceId: string, channelId: string, previous: string, name: string) {
+    if (syncingDevice || !window.confirm(t('devices.confirmAdopt', { previous, name }))) return;
+    syncingDevice = deviceId;
+    try {
+      await adoptGB28181Name(deviceId, channelId, previous, name);
+      showToast(t('devices.nameUpdated'), 'success');
+    } catch (e) {
+      showToast(e instanceof ApiRequestError && e.status === 409
+        ? t('devices.nameChanged') : t('devices.nameFailed'), 'error');
+    } finally {
+      await loadGB28181Devices(true);
+      syncingDevice = null;
+    }
   }
 
   // Remove only the offline SIP registration and its discovered channels.
@@ -1568,7 +1601,14 @@
                     <span class="px-2 py-1 text-xs rounded-full {device.is_online ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-600'}">
                       {device.is_online ? '在线' : '离线'}
                     </span>
-                    {#if !device.is_online}
+                    {#if device.is_online}
+                      <button type="button" class="btn btn-sm btn-outline flex items-center gap-1"
+                        disabled={syncingDevice !== null}
+                        onclick={() => refreshCatalog(device.device_id)}>
+                        <RefreshCw size={14} class={syncingDevice === device.device_id ? 'animate-spin' : ''} />
+                        {t('devices.refreshCatalog')}
+                      </button>
+                    {:else}
                       <button
                         type="button"
                         class="btn btn-sm btn-danger flex items-center gap-1"
@@ -1641,6 +1681,16 @@
                             <div class="flex flex-wrap items-center gap-1.5 min-w-0">
                               <Video class="w-4 h-4 th-text-tertiary" />
                               <span class="text-xs font-medium break-all th-text-primary">{channel.name || channel.channel_id}</span>
+                              {#if channelCamera && channelCamera.id === streamKey && channel.name?.trim() && channelCamera.name !== channel.name.trim()}
+                                {@const previous = channelCamera.name}
+                                {@const reported = channel.name.trim()}
+                                <span class="text-xs th-text-secondary break-all">{t('devices.savedName', { name: previous })}</span>
+                                <button type="button" class="btn btn-sm btn-outline"
+                                  disabled={syncingDevice !== null}
+                                  onclick={() => adoptName(device.device_id, channel.channel_id, previous, reported)}>
+                                  {t('devices.adoptName')}
+                                </button>
+                              {/if}
                               <span class="px-1.5 py-0.5 text-xs rounded {cleanupLabel || (canStopPlay && !mediaPlaying) ? 'bg-amber-100 text-amber-800' : mediaPlaying ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-600'}">
                                 {cleanupLabel || (mediaPlaying ? '播放中' : !device.is_online && playRequested ? '等待设备上线' : canStopPlay ? '等待视频' : '未点播')}
                               </span>

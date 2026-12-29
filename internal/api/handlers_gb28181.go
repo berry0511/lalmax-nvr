@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -45,6 +46,52 @@ func (h *Handler) handleGB28181DeleteDevice(w http.ResponseWriter, r *http.Reque
 	h.logSuccess(r, "gb28181.device.delete", "gb28181", deviceID,
 		"offline GB28181 registration removed", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "device_id": deviceID})
+}
+
+func (h *Handler) handleGBRefreshCatalog(w http.ResponseWriter, r *http.Request) {
+	s := h.gbServerSnapshot()
+	if s == nil {
+		writeError(w, 503, "GB28181 server not available")
+		return
+	}
+	id := chi.URLParam(r, "deviceID")
+	n, err := s.RefreshCatalog(r.Context(), id)
+	switch {
+	case errors.Is(err, gb28181.ErrDeviceNotExist):
+		writeError(w, 404, "device not found")
+	case errors.Is(err, gb28181.ErrDeviceOffline), errors.Is(err, gb28181.ErrCatalogBusy):
+		writeError(w, 409, err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, 504, "catalog response timed out")
+	case err != nil:
+		writeError(w, 502, "catalog query failed")
+	default:
+		h.logSuccess(r, "gb28181.catalog.refresh", "gb28181", id, "catalog received", nil)
+		writeJSON(w, 200, map[string]any{"device_id": id, "channels": n})
+	}
+}
+
+func (h *Handler) handleGBAdoptName(w http.ResponseWriter, r *http.Request) {
+	deviceID, channelID := chi.URLParam(r, "deviceID"), chi.URLParam(r, "channelID")
+	var in struct {
+		Previous string `json:"previous"`
+		Name     string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.Name) == "" || deviceID == "" || channelID == "" || strings.ContainsAny(deviceID+channelID, ":/") {
+		writeError(w, 400, "invalid catalog name confirmation")
+		return
+	}
+	changed, err := h.db.AdoptGB28181ChannelName(r.Context(), deviceID, channelID, in.Previous, strings.TrimSpace(in.Name))
+	if err != nil {
+		writeError(w, 500, "could not update camera name")
+		return
+	}
+	if !changed {
+		writeError(w, 409, "camera or catalog changed; refresh and confirm again")
+		return
+	}
+	h.logSuccess(r, "gb28181.channel.adopt_name", "gb28181", deviceID+":"+channelID, "camera name synchronized", nil)
+	writeJSON(w, 200, map[string]string{"status": "updated"})
 }
 
 // handleGB28181ListDevices returns all registered GB28181 devices.

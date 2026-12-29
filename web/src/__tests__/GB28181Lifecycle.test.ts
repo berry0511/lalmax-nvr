@@ -4,6 +4,7 @@ import { toasts } from '$lib/toast';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import Devices from '../routes/Devices.svelte';
 import {
+  refreshGB28181Catalog, adoptGB28181Name,
   deleteGB28181Device, getSnapshotUrl, listCameras, listGB28181Devices, playGB28181Stream, startCamera, stopCamera, stopGB28181Stream,
   type Camera, type GB28181Channel,
 } from '$lib/api';
@@ -13,6 +14,8 @@ vi.mock('$lib/api', async (importOriginal) => ({
   getSnapshotUrl: vi.fn(() => '/snapshot'),
   listCameras: vi.fn(),
   listGB28181Devices: vi.fn(),
+  refreshGB28181Catalog: vi.fn().mockResolvedValue({ device_id: 'device', channels: 1 }),
+  adoptGB28181Name: vi.fn().mockResolvedValue({ status: 'updated' }),
   deleteGB28181Device: vi.fn().mockResolvedValue(undefined),
   playGB28181Stream: vi.fn(),
   stopGB28181Stream: vi.fn(),
@@ -234,4 +237,27 @@ it.each([false, true])('reports local stop without guessing whether play is unbl
   expect(send).toHaveBeenCalledWith(expect.stringMatching(/\/gb28181\/stop$/), expect.objectContaining({ method: 'POST' }));
   await waitFor(() => expect(view.queryByRole('button', { name: '重试清理' })).toBeNull());
   await waitFor(() => expect((view.getByTitle('开始推流') as HTMLButtonElement).disabled).toBe(!expired));
+});
+
+it('refreshes the selected device and asks before replacing an existing alias, without restarting media', async () => {
+  const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+  vi.stubGlobal('confirm', confirm);
+  vi.mocked(listCameras).mockResolvedValue([camera as Camera]);
+  vi.mocked(listGB28181Devices).mockResolvedValue({ devices: [{
+    device_id: 'device', is_online: true, address: 'local',
+    channels: [{ channel_id: 'channel', name: 'Long', is_playing: true, media_active: true }],
+  }] });
+  const view = render(Devices, { initialTab: 'gb28181' });
+  await fireEvent.click(await view.findByRole('button', { name: /刷新目录|Refresh catalog/ }));
+  await waitFor(() => expect(listGB28181Devices).toHaveBeenCalledTimes(2));
+  expect(refreshGB28181Catalog).toHaveBeenCalledWith('device');
+  const adopt = () => view.getByRole('button', { name: /采用通道名|Use channel name/ });
+  await waitFor(() => expect(adopt().hasAttribute('disabled')).toBe(false));
+  await fireEvent.click(adopt());
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(adoptGB28181Name).not.toHaveBeenCalled();
+  await fireEvent.click(adopt());
+  expect(adoptGB28181Name).toHaveBeenCalledWith('device', 'channel', camera.name, 'Long');
+  expect(stopGB28181Stream).not.toHaveBeenCalled();
+  expect(playGB28181Stream).not.toHaveBeenCalled();
 });
