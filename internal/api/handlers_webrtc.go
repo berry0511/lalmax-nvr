@@ -32,6 +32,7 @@ func (h *Handler) handleCreateWHEPSession(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	appName := "live"
 	if isStreamPlayRoute(r) {
 		info, err := h.mediaEngine.GetStream(r.Context(), streamID)
 		if err != nil {
@@ -41,6 +42,11 @@ func (h *Handler) handleCreateWHEPSession(w http.ResponseWriter, r *http.Request
 		if info == nil {
 			writeError(w, http.StatusNotFound, "stream not found")
 			return
+		}
+		// WHEP uses the full app/stream identity; take the app from the
+		// resolved media group, not from a client-supplied query parameter.
+		if info.AppName != "" {
+			appName = info.AppName
 		}
 	} else {
 		cam, err := h.db.GetCamera(r.Context(), id)
@@ -61,7 +67,7 @@ func (h *Handler) handleCreateWHEPSession(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	upstream, err := h.mediaPlayURL(r.Context(), streamID, "webrtc")
+	upstream, err := h.mediaPlayURLForApp(r.Context(), streamID, appName, "webrtc")
 	if err != nil || upstream == nil {
 		writeError(w, http.StatusServiceUnavailable, "WebRTC not available")
 		return

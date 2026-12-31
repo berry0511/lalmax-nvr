@@ -816,6 +816,71 @@ func TestWHEP_UsesMediaEngineProxy_ForExternalStream(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, delRR.Code)
 }
 
+func TestWHEP_StreamProxyUsesMediaAppName(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		statApp string
+		wantApp string
+	}{
+		{name: "custom", statApp: "KTYCFB0131262730001T", wantApp: "KTYCFB0131262730001T"},
+		{name: "live", statApp: "live", wantApp: "live"},
+		{name: "legacy_empty", wantApp: "live"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db, store := setupTestDB(t)
+			t.Cleanup(func() { _ = db.Close() })
+
+			const streamID = "stream0"
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/stat/group":
+					if r.Method != http.MethodGet || r.URL.Query().Get("stream_name") != streamID {
+						http.Error(w, "unexpected stat request", http.StatusBadRequest)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error_code": 0,
+						"data": map[string]string{
+							"stream_name": streamID,
+							"app_name":    tc.statApp,
+						},
+					})
+				case "/webrtc/whep":
+					if r.Method != http.MethodPost || r.URL.Query().Get("streamid") != streamID {
+						http.Error(w, "unexpected WHEP request", http.StatusBadRequest)
+						return
+					}
+					if app := r.URL.Query().Get("app_name"); app != tc.wantApp {
+						http.Error(w, "stream not found in app "+app, http.StatusNotFound)
+						return
+					}
+					w.Header().Set("Content-Type", "application/sdp")
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, "answer-sdp")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(upstream.Close)
+
+			engine, err := media.NewLalmaxHTTP(media.LalmaxHTTPConfig{BaseURL: upstream.URL})
+			require.NoError(t, err)
+			h := NewHandler(db, store, noopAuthMW(), nil, nil, "", nil, nil)
+			h.SetMediaEngine(engine)
+
+			req := httptest.NewRequest(http.MethodPost, "/api/streams/"+streamID+"/stream/webrtc?app_name=ignored", strings.NewReader("v=0"))
+			req.Header.Set("Content-Type", "application/sdp")
+			rr := httptest.NewRecorder()
+			h.Routes().ServeHTTP(rr, req)
+
+			require.Equal(t, http.StatusCreated, rr.Code, rr.Body.String())
+			require.Equal(t, "answer-sdp", rr.Body.String())
+		})
+	}
+}
+
 func pathBase(p string) string {
 	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
 		return p[idx+1:]

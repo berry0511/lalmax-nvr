@@ -1184,12 +1184,16 @@ func cameraIDFromParam(r *http.Request, param string) string {
 }
 
 func (h *Handler) mediaPlayURL(ctx context.Context, cameraID, protocol string) (*url.URL, error) {
+	return h.mediaPlayURLForApp(ctx, cameraID, "live", protocol)
+}
+
+func (h *Handler) mediaPlayURLForApp(ctx context.Context, streamID, appName, protocol string) (*url.URL, error) {
 	if h.mediaEngine == nil {
 		return nil, nil
 	}
 	playURL, err := h.mediaEngine.BuildPlayURL(ctx, media.PlayURLRequest{
-		StreamID: cameraID,
-		AppName:  "live",
+		StreamID: streamID,
+		AppName:  appName,
 		Protocol: protocol,
 	})
 	if err != nil || playURL == nil || playURL.URL == "" {
